@@ -57,9 +57,15 @@ import logging
 
 import numpy as np
 
+from .prefetch import (PassLog, Prefetcher, TableRanges, dataset_threads,
+                       read_rows_ahead)
+
 logger = logging.getLogger(__name__)
 
 STORAGE_FORMATS = ('padded', 'compact')
+# Selections of up to this many rows are counted row by row
+# (layout_n_nonzero_tokens), larger ones a group of rows at a time
+_FEW_ROWS = 100_000
 # Columns that only the compact layout has
 COMPACT_COLUMNS = ('segment_lengths', 'model_input_size')
 SPECIAL_TOKEN_NAMES = ('batch', 'gene_panel', 'assay', 'species', 'tissue')
@@ -326,7 +332,8 @@ def _segment_length_without_scan(dataset) -> int | None:
     return int(int(table.column('model_input_size')[0].as_py()) / n_seg)
 
 
-def data_segment_length(dataset, group_rows: int = 262_144) -> int | None:
+def data_segment_length(dataset, group_rows: int = 262_144,
+                        threads: int | None = None) -> int | None:
     """
     Segment length of the rows of a compact dataset: the stride
     (`tokenized_seq_len_cell`) the cell datasets must read it with.
@@ -340,7 +347,9 @@ def data_segment_length(dataset, group_rows: int = 262_144) -> int | None:
     of the underlying table is scanned (also the rows a selection with an
     indices mapping leaves out; a contiguous selection is a slice of the
     table), a group of rows at a time, reading only the list offsets of
-    `segment_lengths`. None for a dataset without rows.
+    `segment_lengths`, with the offsets of the next groups read ahead by
+    `threads` threads (`terra.datasets.prefetch`). None for a dataset
+    without rows.
     """
     import pyarrow.compute as pc
 
@@ -348,18 +357,62 @@ def data_segment_length(dataset, group_rows: int = 262_144) -> int | None:
     if stride is not None:
         return stride
     table = _underlying_table(dataset)
-    column = table.column('segment_lengths')
-    best_n, best_row = 0, None
-    for start in range(0, table.num_rows, group_rows):
-        n_seg = pc.list_value_length(column.slice(start, group_rows))
+    best = {'n': 0, 'row': None}
+
+    def scan(start, part):
+        n_seg = pc.list_value_length(part.column('segment_lengths'))
         n_max = pc.max(n_seg).as_py()
-        if n_max is not None and n_max > best_n:
-            best_n = int(n_max)
-            best_row = start + int(pc.index(n_seg, n_max).as_py())
-    if best_row is None:
+        if n_max is not None and n_max > best['n']:
+            best['n'] = int(n_max)
+            best['row'] = start + int(pc.index(n_seg, n_max).as_py())
+
+    _read_groups('data_segment_length (segment lengths scan)', table,
+                 ['segment_lengths'], group_rows, None,
+                 dataset_threads(dataset, threads), scan,
+                 own_buffers_only=True)
+    if best['row'] is None:
         return None
-    mis = int(table.column('model_input_size')[best_row].as_py())
-    return int(mis / best_n)
+    mis = int(table.column('model_input_size')[best['row']].as_py())
+    return int(mis / best['n'])
+
+
+def _read_groups(name: str, table, columns, group_rows: int,
+                 selected: np.ndarray | None, threads: int, compute,
+                 own_buffers_only: bool = False):
+    """
+    Call `compute(start, part)` on the groups of `group_rows` rows of a
+    pyarrow `table` in order (`part`: the group's slice of `columns`),
+    leaving out groups without `selected` rows (if given). The record
+    batches of the next groups are read ahead with `threads` threads (of
+    `columns`, only their own buffers with `own_buffers_only`, e.g. the
+    offsets of a list column). Logs the pass (`PassLog`).
+    """
+    starts = np.arange(0, table.num_rows, group_rows, dtype=np.int64)
+    if selected is not None and len(starts):
+        holds = np.zeros(len(starts), dtype=bool)
+        for i in range(0, len(selected), 1 << 24):
+            holds[np.asarray(selected[i:i + (1 << 24)], dtype=np.int64)
+                  // group_rows] = True
+        starts = starts[holds]
+    sizes = np.minimum(starts + group_rows, table.num_rows) - starts
+    ranges = TableRanges(table, columns, own_buffers_only)
+    batches = np.zeros(ranges.n_chunks, dtype=bool)
+    for start in starts:
+        chunks = ranges.chunks_of_rows(int(start), int(start) + group_rows)
+        batches[chunks.start:chunks.stop] = True
+    log = PassLog(name, int(sizes.sum()), int(batches.sum()), threads)
+    part_table = table.select(columns)
+    done = 0
+    with Prefetcher(threads) as prefetcher:
+        for k in prefetcher.steps(
+                len(starts),
+                lambda k: ranges.rows(int(starts[k]),
+                                      int(starts[k]) + group_rows)):
+            start = int(starts[k])
+            compute(start, part_table.slice(start, group_rows))
+            done += int(sizes[k])
+            log.update(done)
+    log.done()
 
 
 def _layout_slicing(stride: int, seq_len_cell: int, n_segments: int,
@@ -467,6 +520,7 @@ def layout_n_nonzero_tokens(dataset,
                             truncate_neighbors: bool = False,
                             rows: np.ndarray | None = None,
                             group_rows: int = 262_144,
+                            threads: int | None = None,
                             ) -> np.ndarray:
     """
     Number of gene tokens of each row of a compact dataset in the layout that
@@ -492,6 +546,10 @@ def layout_n_nonzero_tokens(dataset,
         Rows of `dataset` to count (default: all, in the dataset's order).
     group_rows:
         Rows read at a time (bounds the memory used).
+    threads:
+        Threads that read the record batches of the next groups ahead
+        (`terra.datasets.prefetch`; default: `TERRA_PREFETCH_THREADS`, else
+        64; 0 or 1: none).
 
     Returns
     ----------
@@ -502,40 +560,59 @@ def layout_n_nonzero_tokens(dataset,
     """
     if not is_compact(dataset):
         raise ValueError('layout_n_nonzero_tokens needs a compact dataset.')
-    import pyarrow as pa
-
     full_table = _underlying_table(dataset)
     selected = _selected_rows(dataset)
     if rows is not None:
         rows = np.arange(len(dataset))[np.asarray(rows, dtype=np.int64)]
         selected = rows if selected is None else selected[rows]
+    threads = dataset_threads(dataset, threads)
     stride = tokenized_seq_len_cell or seq_len_cell
+    few = selected is not None and len(selected) <= _FEW_ROWS
+    if few and len(selected) == 0:
+        return np.zeros(0, dtype=np.int32)
     if not (truncate_neighbors or stride != seq_len_cell):
         # The rows are read as stored (no re-slicing, CellGraphDataset):
         # their n_nonzero_tokens
-        nnz = np.asarray(full_table.column('n_nonzero_tokens').to_numpy(),
-                         dtype=np.int32)
+        if few:
+            rows_of = TableRanges(full_table, ['n_nonzero_tokens'])
+            read_rows_ahead(rows_of, selected, threads)
+            part = rows_of.take(selected).combine_chunks()
+            return np.asarray(part.column(0).to_numpy(), dtype=np.int32)
+        nnz = np.zeros(full_table.num_rows, dtype=np.int32)
+
+        def read_nnz(start, part):
+            nnz[start:start + part.num_rows] = part.column(
+                'n_nonzero_tokens').to_numpy()
+
+        _read_groups('layout_n_nonzero_tokens (stored n_nonzero_tokens)',
+                     full_table, ['n_nonzero_tokens'], group_rows, selected,
+                     threads, read_nnz)
         return nnz if selected is None else nnz[selected]
-    meta = full_table.select(
-        ['segment_lengths', 'n_nonzero_tokens', 'model_input_size'])
+    columns = ['segment_lengths', 'n_nonzero_tokens', 'model_input_size']
+    meta = full_table.select(columns)
     kwargs = dict(stride=stride, seq_len_cell=seq_len_cell,
                   n_segments=n_segments,
                   truncate_neighbors=truncate_neighbors)
-    if selected is not None and len(selected) <= 100_000:
-        # Few rows: read only those (one-row slices are zero-copy)
-        if len(selected) == 0:
-            return np.zeros(0, dtype=np.int32)
-        part = pa.concat_tables(
-            [meta.slice(int(r), 1) for r in selected]).combine_chunks()
+    if few:
+        # Few rows: read only those (one-row slices are zero-copy), their
+        # record batches read ahead
+        rows_of = TableRanges(meta, columns)
+        read_rows_ahead(rows_of, selected, threads)
+        part = rows_of.take(selected).combine_chunks()
         return _layout_counts_of_table(
             part, full_table, selected, **kwargs).astype(np.int32)
-    # Every row of the table, a group of rows at a time, then the selection
-    counts = np.empty(meta.num_rows, dtype=np.int32)
-    for start in range(0, meta.num_rows, group_rows):
-        part = meta.slice(start, group_rows)
+    # Every group of rows that holds a selected row (every row without a
+    # selection), then the selection
+    counts = np.zeros(meta.num_rows, dtype=np.int32)
+
+    def count(start, part):
         counts[start:start + part.num_rows] = _layout_counts_of_table(
             part, full_table, np.arange(start, start + part.num_rows),
             **kwargs)
+
+    _read_groups(f'layout_n_nonzero_tokens ({int(n_segments)} x '
+                 f'{seq_len_cell} of {stride})', meta, columns, group_rows,
+                 selected, threads, count)
     return counts if selected is None else counts[selected]
 
 

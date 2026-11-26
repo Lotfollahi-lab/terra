@@ -12,6 +12,7 @@ import pyarrow.compute as pc
 from datasets import load_from_disk
 
 from .compact import is_compact
+from .prefetch import read_dataset_rows_ahead
 
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,9 @@ def _identity_positions(n_rows: int) -> list[int]:
 
 
 def _cell_ids_at(ds: datasets.Dataset, positions: list[int]) -> list[str]:
+    # The rows are spread over the dataset, each in another record batch:
+    # their cell ids are read ahead in parallel (terra.datasets.prefetch)
+    read_dataset_rows_ahead(ds, ['cell_id'], positions)
     return list(ds.select_columns(['cell_id']).select(positions)['cell_id'])
 
 

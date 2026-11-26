@@ -130,6 +130,15 @@ and this project adheres to [Semantic Versioning][].
         from its tokenizer record and the Arrow metadata when every row has
         `n_neighs + 1` segments, instead of from a scan of every row (one
         read per record batch, 115,488 on the 112.6M-row corpus).
+    -   The passes that remain (the lengths of the layout a model reads,
+        the scan of the segment lengths of datasets without a usable record,
+        the checks of precomputed splits and lengths lists) read the record
+        batches they need ahead in parallel threads, 64 by default
+        (`TERRA_PREFETCH_THREADS`; 0 turns it off), so that on a network file
+        system with a cold cache the reads overlap instead of waiting for one
+        another. Full passes log their progress and an estimate of the time
+        left; a selection of rows reads only the record batches that hold
+        them.
 -   Faster inference with the same results:
     -   `embed_dataset`, `gene_embed_dataset`, `infer` and
         `infer_token_distance` compute the cell-only context on the special

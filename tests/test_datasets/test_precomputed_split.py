@@ -139,3 +139,37 @@ def test_vectorized_heldout_scan_matches_the_batch_id_rule():
     assert [c for c, m in zip(cell_ids, fast) if m] == [
         '1_batch1_0', '1_batch1_1', '1_batch1_2', '1_batch1_3', '1_batch1',
         'x-1_batch1_0']
+
+
+def test_identity_rows_are_read_ahead(tmp_path, monkeypatch):
+    # The recorded rows are read ahead in parallel (each may be in another
+    # record batch of a large corpus); the check is unchanged
+    from datasets import load_from_disk
+
+    from terra.datasets import prefetch as P
+    real = P._read_range
+    calls = []
+
+    def read(scratch, address, size):
+        calls.append((address, size))
+        real(scratch, address, size)
+    monkeypatch.setattr(P, '_read_range', read)
+    _dataset().save_to_disk(tmp_path / 'ds', num_shards=3)
+    ds = load_from_disk(str(tmp_path / 'ds'))
+    save_precomputed_split(ds, [0, 5, 7], tmp_path / 'split.pkl')
+    assert calls
+    _dataset(CELL_IDS[12:] + CELL_IDS[:12]).save_to_disk(tmp_path / 'other',
+                                                         num_shards=3)
+    other = load_from_disk(str(tmp_path / 'other'))
+    for threads in ('0', '1', '4'):
+        monkeypatch.setenv('TERRA_PREFETCH_THREADS', threads)
+        calls.clear()
+        assert load_precomputed_split(tmp_path / 'split.pkl', ds) == [0, 5, 7]
+        assert bool(calls) == (threads == '4')
+        with pytest.raises(ValueError, match='another tokenization'):
+            load_precomputed_split(tmp_path / 'split.pkl', other)
+        # an in-memory dataset is not read ahead
+        calls.clear()
+        assert load_precomputed_split(tmp_path / 'split.pkl',
+                                      _dataset()) == [0, 5, 7]
+        assert calls == []

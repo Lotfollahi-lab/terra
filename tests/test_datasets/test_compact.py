@@ -886,3 +886,279 @@ def test_padded_datasets_are_written_and_read_as_before(production_layout):
         assert not item['tokens'][2 + n:].any()
         assert not item['values'][2 + n:].any()
     assert n_skipped > 0
+
+
+# The start-up passes read the record batches of the next groups of rows
+# ahead in threads (terra.datasets.prefetch): same lengths, every page they
+# read is read ahead, threads joined, errors raised
+
+def _prefetch_threads():
+    import threading
+    return [t for t in threading.enumerate()
+            if t.name.startswith('terra-prefetch')]
+
+
+def _recorded_reads(monkeypatch):
+    """Record the ranges read ahead (and read them)."""
+    from terra.datasets import prefetch as P
+    real = P._read_range
+    calls = []
+
+    def read(scratch, address, size):
+        calls.append((address, size))
+        real(scratch, address, size)
+    monkeypatch.setattr(P, '_read_range', read)
+    return calls
+
+
+def _covered(calls, buffers):
+    """Whether the ranges read cover every buffer."""
+    spans = sorted(calls)
+    for b in buffers:
+        if not any(a <= b.address and b.address + b.size <= a + n
+                   for a, n in spans):
+            return False
+    return True
+
+
+@pytest.fixture(scope='module')
+def chunked(tokenized, tmp_path_factory):
+    """
+    The compact datasets of the variants as memory-mapped arrow files in
+    record batches of 3 rows (14 per dataset).
+    """
+    import pyarrow as pa
+    tmp_path = tmp_path_factory.mktemp('compact_chunked')
+    out = {}
+    for variant in VARIANTS:
+        table = tokenized[(variant, 'compact', 0)].data.table
+        path = tmp_path / f'{variant}.arrow'
+        with pa.OSFile(str(path), 'wb') as sink:
+            with pa.ipc.new_stream(sink, table.schema) as writer:
+                writer.write_table(table, max_chunksize=3)
+        ds = datasets.Dataset.from_file(str(path))
+        assert ds.data.table.column('segment_lengths').num_chunks == 14
+        out[variant] = ds
+    return out
+
+
+@pytest.mark.parametrize('variant', list(VARIANTS))
+@pytest.mark.parametrize('seq_len_cell,n_neighs', LAYOUTS)
+def test_layout_lengths_read_ahead(chunked, tokenized, variant, seq_len_cell,
+                                   n_neighs, monkeypatch):
+    from terra.datasets import compact as C
+    padded = tokenized[(variant, 'padded', 0)]
+    expected = np.array(_padded_layout_lengths(padded, seq_len_cell, n_neighs))
+    layout = dict(seq_len_cell=seq_len_cell, n_segments=n_neighs + 1,
+                  tokenized_seq_len_cell=SEQ,
+                  truncate_neighbors=n_neighs != N_NEIGHS)
+    ds = chunked[variant]
+    sel = [38, 2, 17, 3, 21, 20, 0, 39, 9]
+    for threads in (0, 1, 3, 64):
+        for group_rows in (1, 4, 7, 262_144):
+            got = layout_n_nonzero_tokens(ds, group_rows=group_rows,
+                                          threads=threads, **layout)
+            assert got.dtype == np.int32
+            assert got.tolist() == expected.tolist()
+        # selections: few rows (row by row), and many (group by group, the
+        # groups without selected rows left out)
+        for few_rows in (100_000, 0):
+            monkeypatch.setattr(C, '_FEW_ROWS', few_rows)
+            for d, rows in ((ds.select(sel), sel),
+                            (ds.select(range(5, 33)), list(range(5, 33))),
+                            (ds.with_format('torch').select(sel[:3]),
+                             sel[:3])):
+                got = layout_n_nonzero_tokens(d, group_rows=4,
+                                              threads=threads, **layout)
+                assert got.tolist() == expected[rows].tolist()
+            got = layout_n_nonzero_tokens(ds.select(sel), rows=[4, 0, 8],
+                                          group_rows=5, threads=threads,
+                                          **layout)
+            assert got.tolist() == expected[[21, 38, 9]].tolist()
+            monkeypatch.undo()
+    # the environment variable sets the threads
+    monkeypatch.setenv('TERRA_PREFETCH_THREADS', '2')
+    assert layout_n_nonzero_tokens(ds, group_rows=4, **layout).tolist() == \
+        expected.tolist()
+    assert not _prefetch_threads()
+
+
+def test_layout_pass_reads_its_record_batches_ahead(chunked, monkeypatch):
+    from terra.datasets import compact as C
+    ds = chunked['corpus']
+    table = ds.data.table
+    columns = ['segment_lengths', 'n_nonzero_tokens', 'model_input_size']
+    layout = dict(seq_len_cell=4, n_segments=3, tokenized_seq_len_cell=SEQ,
+                  truncate_neighbors=True)
+
+    def buffers(chunk_ids, cols=columns):
+        return [b for c in cols for i in chunk_ids
+                for b in table.column(c).chunk(i).buffers()
+                if b is not None and b.size]
+    calls = _recorded_reads(monkeypatch)
+    layout_n_nonzero_tokens(ds, group_rows=4, threads=4, **layout)
+    assert _covered(calls, buffers(range(14)))
+    # without threads, or in memory, nothing is read ahead
+    calls.clear()
+    layout_n_nonzero_tokens(ds, group_rows=4, threads=1, **layout)
+    in_memory = datasets.Dataset(ds.data.table)
+    layout_n_nonzero_tokens(in_memory, group_rows=4, threads=4, **layout)
+    assert calls == []
+    # a selection reads (and counts) only the groups that hold its rows
+    monkeypatch.setattr(C, '_FEW_ROWS', 0)
+    counted = []
+    real_counts = C._layout_counts_of_table
+
+    def counts(part, full_table, abs_rows, **kwargs):
+        counted.append(int(abs_rows[0]))
+        return real_counts(part, full_table, abs_rows, **kwargs)
+    monkeypatch.setattr(C, '_layout_counts_of_table', counts)
+    sel = ds.select([33, 2, 35])
+    calls.clear()
+    full = layout_n_nonzero_tokens(ds, threads=0, **layout)
+    counted.clear()
+    got = layout_n_nonzero_tokens(sel, group_rows=4, threads=4, **layout)
+    assert got.tolist() == full[[33, 2, 35]].tolist()
+    assert counted == [0, 32]
+    assert _covered(calls, buffers([0, 1, 10, 11]))
+    assert not _covered(calls, buffers([5]))
+    # the few-rows path reads the record batches of its rows
+    monkeypatch.undo()
+    calls = _recorded_reads(monkeypatch)
+    check_n_nonzero_tokens(full[[33, 2, 35]], sel, **layout)
+    assert _covered(calls, buffers([11, 0]))
+    assert not _covered(calls, buffers([5]))
+    assert not _prefetch_threads()
+
+
+def test_layout_lengths_of_several_files_read_ahead(tokenized, tmp_path):
+    # A dataset of several memory-mapped arrow files, as load_from_disk
+    # concatenates them (each file in record batches of 4 rows)
+    import pyarrow as pa
+    for variant in VARIANTS:
+        table = tokenized[(variant, 'compact', 0)].data.table
+        n = table.num_rows
+        parts = []
+        for k, (lo, hi) in enumerate(((0, 13), (13, 27), (27, n))):
+            path = tmp_path / f'{variant}_{k}.arrow'
+            with pa.OSFile(str(path), 'wb') as sink:
+                with pa.ipc.new_stream(sink, table.schema) as writer:
+                    writer.write_table(table.slice(lo, hi - lo),
+                                       max_chunksize=4)
+            parts.append(datasets.Dataset.from_file(str(path)))
+        ds = datasets.concatenate_datasets(parts)
+        assert len(ds.cache_files) == 3 and len(ds) == n > 27
+        padded = tokenized[(variant, 'padded', 0)]
+        for seq_len_cell, n_neighs in ((SEQ, N_NEIGHS), (4, 2)):
+            expected = _padded_layout_lengths(padded, seq_len_cell, n_neighs)
+            layout = dict(seq_len_cell=seq_len_cell, n_segments=n_neighs + 1,
+                          tokenized_seq_len_cell=SEQ,
+                          truncate_neighbors=n_neighs != N_NEIGHS)
+            for threads in (0, 8):
+                for group_rows in (5, 262_144):
+                    got = layout_n_nonzero_tokens(
+                        ds, group_rows=group_rows, threads=threads, **layout)
+                    assert got.tolist() == expected, (variant, threads)
+                sel = [n - 1, 0, 13, 12, 26, 27, 7]
+                got = layout_n_nonzero_tokens(ds.select(sel), group_rows=5,
+                                              threads=threads, **layout)
+                assert got.tolist() == [expected[r] for r in sel]
+        assert data_segment_length(ds, group_rows=5, threads=8) == SEQ
+    assert not _prefetch_threads()
+
+
+def test_stored_layout_lengths_read_ahead(chunked, tokenized, monkeypatch):
+    # the layout of the stored rows: their n_nonzero_tokens
+    from terra.datasets import compact as C
+    ds = chunked['corpus']
+    expected = [int(x) for x in
+                tokenized[('corpus', 'compact', 0)]['n_nonzero_tokens']]
+    layout = dict(seq_len_cell=SEQ, n_segments=N_NEIGHS + 1)
+    calls = _recorded_reads(monkeypatch)
+    assert layout_n_nonzero_tokens(ds, group_rows=5, threads=4,
+                                   **layout).tolist() == expected
+    table = ds.data.table
+    assert _covered(calls, [b for c in table.column('n_nonzero_tokens').chunks
+                            for b in c.buffers() if b is not None])
+    # only the n_nonzero_tokens column is read
+    assert not _covered(calls, [table.column('gene_tokens').chunk(0)
+                                .buffers()[-1]])
+    for few_rows in (100_000, 0):
+        monkeypatch.setattr(C, '_FEW_ROWS', few_rows)
+        sel = [39, 4, 4, 0]
+        got = layout_n_nonzero_tokens(ds.select(sel), group_rows=5,
+                                      threads=4, **layout)
+        assert got.dtype == np.int32
+        assert got.tolist() == [expected[r] for r in sel]
+        assert layout_n_nonzero_tokens(ds.select([]), threads=4,
+                                       **layout).tolist() == []
+
+
+def test_segment_length_scan_reads_the_offsets_ahead(chunked, monkeypatch):
+    from terra.datasets import compact as C
+    from terra.datasets import prefetch as P
+    monkeypatch.setattr(C, '_segment_length_without_scan', lambda ds: None)
+    calls = _recorded_reads(monkeypatch)
+    requested = []
+    real_submit = P.Prefetcher.submit
+
+    def submit(self, ranges, buffers=()):
+        requested.extend(ranges)
+        return real_submit(self, ranges, buffers)
+    monkeypatch.setattr(P.Prefetcher, 'submit', submit)
+    for variant, ds in chunked.items():
+        calls.clear()
+        requested.clear()
+        assert data_segment_length(ds, group_rows=4, threads=4) == SEQ
+        column = ds.data.table.column('segment_lengths')
+        offsets = [c.buffers()[1] for c in column.chunks]
+        values = [c.buffers()[3] for c in column.chunks]
+        assert _covered(calls, offsets), variant
+        # the offsets are asked for, not the values (pages less than a page
+        # away from the offsets are read with them; a record batch that two
+        # groups share is asked for by both)
+        assert set(requested) == {(b.address, b.size)
+                                  for b in offsets}, variant
+        assert not set(requested) & {(b.address, b.size) for b in values}
+        assert data_segment_length(ds.select([3, 1]), threads=4) == SEQ
+        assert data_segment_length(ds.select(range(30, 40)),
+                                   threads=4) == SEQ
+    assert not _prefetch_threads()
+
+
+def test_read_errors_are_raised_and_threads_joined(chunked, monkeypatch):
+    from terra.datasets import prefetch as P
+
+    def fail(scratch, address, size):
+        raise OSError('Input/output error')
+    monkeypatch.setattr(P, '_read_range', fail)
+    layout = dict(seq_len_cell=4, n_segments=3, tokenized_seq_len_cell=SEQ,
+                  truncate_neighbors=True)
+    ds = chunked['corpus']
+    with pytest.raises(OSError, match='Input/output error'):
+        layout_n_nonzero_tokens(ds, group_rows=4, threads=4, **layout)
+    with pytest.raises(OSError, match='Input/output error'):
+        layout_n_nonzero_tokens(ds.select([3, 30]), threads=4, **layout)
+    assert not _prefetch_threads()
+    # a pass that raises joins the threads too
+    monkeypatch.undo()
+    with pytest.raises(ValueError, match='exceeds the dataset'):
+        layout_n_nonzero_tokens(ds, seq_len_cell=4, n_segments=N_NEIGHS + 3,
+                                tokenized_seq_len_cell=SEQ,
+                                truncate_neighbors=True, group_rows=4,
+                                threads=4)
+    assert not _prefetch_threads()
+
+
+def test_cell_dataset_lengths_read_ahead(chunked, tokenized, monkeypatch):
+    # CellGraphDataset reads ahead with the threads of the environment
+    padded = tokenized[('corpus', 'padded', 0)]
+    expected = _padded_layout_lengths(padded, 4, 2)
+    calls = _recorded_reads(monkeypatch)
+    for threads in ('0', '8'):
+        monkeypatch.setenv('TERRA_PREFETCH_THREADS', threads)
+        calls.clear()
+        dc = _cell_dataset(chunked['corpus'].with_format('torch'), 4, 2)
+        assert dc.n_nz_tokens.tolist() == expected
+        assert bool(calls) == (threads == '8')
+    assert not _prefetch_threads()
