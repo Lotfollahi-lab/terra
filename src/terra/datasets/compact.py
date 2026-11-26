@@ -452,6 +452,40 @@ def _expanded_tokens(tokens: np.ndarray, seg_lens: np.ndarray,
     return out
 
 
+def _segment_sums(seg_values: np.ndarray, n_seg_row: np.ndarray,
+                  keep_seg: np.ndarray, seq_len_cell: int):
+    """
+    Per row (int64): the sum of its segment lengths (`seg_values`, the
+    segments of the rows one after the other, `n_seg_row` per row), and the
+    sum of min(length, seq_len_cell) over its first `keep_seg` segments.
+    """
+    n = len(n_seg_row)
+    k = int(n_seg_row[0]) if n else 0
+    if n and (n_seg_row == k).all():
+        # Every row has k segments (e.g. all rows of a k-NN corpus): sums
+        # over the columns of a rows x k matrix, as the general case adds
+        # the same integers
+        seg = seg_values.reshape(n, k)
+        stored = seg.sum(axis=1)
+        clipped = np.minimum(seg, seq_len_cell)
+        if (keep_seg == keep_seg[0]).all():
+            counts = clipped[:, :max(int(keep_seg[0]), 0)].sum(axis=1)
+        else:
+            counts = np.where(np.arange(k) < keep_seg[:, None],
+                              clipped, 0).sum(axis=1)
+        return stored, counts
+    row_of = np.repeat(np.arange(n), n_seg_row)
+    starts = np.cumsum(n_seg_row) - n_seg_row
+    pos = np.arange(len(seg_values)) - np.repeat(starts, n_seg_row)
+    stored = np.rint(np.bincount(row_of, weights=seg_values,
+                                 minlength=n)).astype(np.int64)
+    take = pos < keep_seg[row_of]
+    counts = np.rint(np.bincount(
+        row_of[take], weights=np.minimum(seg_values[take], seq_len_cell),
+        minlength=n)).astype(np.int64)
+    return stored, counts
+
+
 def _layout_counts_of_table(part, full_table, abs_rows: np.ndarray,
                             stride: int, seq_len_cell: int, n_segments: int,
                             truncate_neighbors: bool) -> np.ndarray:
@@ -483,15 +517,9 @@ def _layout_counts_of_table(part, full_table, abs_rows: np.ndarray,
     # all gene tokens (stored entries == n_nonzero_tokens; the sparse ranking
     # path): segment s of the layout is segment s of the row, so it holds
     # min(stored entries, seq_len_cell) gene tokens.
-    row_of = np.repeat(np.arange(n), n_seg_row)
     starts = np.cumsum(n_seg_row) - n_seg_row
-    pos = np.arange(len(seg_values)) - np.repeat(starts, n_seg_row)
-    stored = np.rint(np.bincount(row_of, weights=seg_values,
-                                 minlength=n)).astype(np.int64)
-    take = pos < keep_seg[row_of]
-    counts = np.rint(np.bincount(
-        row_of[take], weights=np.minimum(seg_values[take], seq_len_cell),
-        minlength=n)).astype(np.int64)
+    stored, counts = _segment_sums(seg_values, n_seg_row, keep_seg,
+                                   seq_len_cell)
     counts = np.where(resliced, counts, nnz)
     row_seg_len = mis // np.maximum(n_seg_row, 1)
     exact = ~resliced | ((n_seg_row > 0) & (row_seg_len == stride)

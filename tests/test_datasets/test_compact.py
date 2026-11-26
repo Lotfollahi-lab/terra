@@ -1162,3 +1162,51 @@ def test_cell_dataset_lengths_read_ahead(chunked, tokenized, monkeypatch):
         assert dc.n_nz_tokens.tolist() == expected
         assert bool(calls) == (threads == '8')
     assert not _prefetch_threads()
+
+
+def _segment_sums_reference(seg_values, n_seg_row, keep_seg, seq_len_cell):
+    """The sums as layout_n_nonzero_tokens computed them for every row."""
+    n = len(n_seg_row)
+    row_of = np.repeat(np.arange(n), n_seg_row)
+    starts = np.cumsum(n_seg_row) - n_seg_row
+    pos = np.arange(len(seg_values)) - np.repeat(starts, n_seg_row)
+    stored = np.rint(np.bincount(row_of, weights=seg_values,
+                                 minlength=n)).astype(np.int64)
+    take = pos < keep_seg[row_of]
+    counts = np.rint(np.bincount(
+        row_of[take], weights=np.minimum(seg_values[take], seq_len_cell),
+        minlength=n)).astype(np.int64)
+    return stored, counts
+
+
+def test_segment_sums_of_uniform_rows():
+    from terra.datasets.compact import _segment_sums
+    rng = np.random.default_rng(3)
+    cases = []
+    for n, k in ((1, 1), (5, 17), (1000, 17), (300, 5), (7, 0), (64, 1)):
+        for seq_len_cell in (1, 4, 256, 512, 600):
+            for keep in ('same', 'varying', 'more', 'zero'):
+                seg = rng.integers(0, 513, (n, k))
+                seg[rng.random((n, k)) < 0.2] = 0
+                seg[rng.random((n, k)) < 0.1] = 512
+                keep_seg = {'same': np.full(n, min(k, 11)),
+                            'varying': rng.integers(0, k + 1, n),
+                            'more': np.full(n, k + 3),
+                            'zero': np.zeros(n, dtype=np.int64)}[keep]
+                cases.append((seg.ravel(), np.full(n, k), keep_seg,
+                              seq_len_cell))
+    # rows with other numbers of segments (the general case)
+    n_seg = rng.integers(0, 18, 200)
+    cases.append((rng.integers(0, 513, n_seg.sum()), n_seg,
+                  rng.integers(0, 18, 200), 256))
+    cases.append((np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64),
+                  np.zeros(0, dtype=np.int64), 256))
+    for seg_values, n_seg_row, keep_seg, seq_len_cell in cases:
+        args = (np.asarray(seg_values, dtype=np.int64),
+                np.asarray(n_seg_row, dtype=np.int64),
+                np.asarray(keep_seg, dtype=np.int64), seq_len_cell)
+        got = _segment_sums(*args)
+        expected = _segment_sums_reference(*args)
+        for g, e in zip(got, expected):
+            assert g.dtype == e.dtype == np.int64
+            assert np.array_equal(g, e)

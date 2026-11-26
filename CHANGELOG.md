@@ -139,6 +139,9 @@ and this project adheres to [Semantic Versioning][].
         another. Full passes log their progress and an estimate of the time
         left; a selection of rows reads only the record batches that hold
         them.
+    -   The layout lengths of rows with the same number of segments are
+        summed as a matrix: the pass over the 112.6M-row corpus takes about
+        a third of the CPU time.
 -   Faster inference with the same results:
     -   `embed_dataset`, `gene_embed_dataset`, `infer` and
         `infer_token_distance` compute the cell-only context on the special
