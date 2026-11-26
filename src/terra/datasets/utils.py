@@ -336,6 +336,68 @@ def _heldout_row_mask(ds: datasets.Dataset,
     return mask
 
 
+def _batch_id_masks(ds: datasets.Dataset, id_sets: list,
+                    group_rows: int = 262_144) -> list | None:
+    """
+    For each set of batch ids in `id_sets`, the mask of the rows of `ds`
+    whose batch id (`_batch_ids_from_cell_ids` of their cell id) is in the
+    set, as `prepare_dataset` computed it from the cell ids of every row
+    made into numpy arrays of strings.
+
+    Here the batch ids are made and matched on the Arrow cell id column, a
+    group of rows at a time, with the record batches of the next groups read
+    ahead (terra.datasets.prefetch): no Python string per row (minutes of
+    CPU and gigabytes of memory for the 112.6M cell ids of the corpus).
+    None (the caller computes the masks with numpy, as before) for a dataset
+    with an indices mapping or missing cell ids, ids that are not strings,
+    and ids longer than every batch id of the dataset (numpy cuts the ids to
+    the length of the batch ids' string dtype, so that such an id may match
+    a shorter batch id there).
+    """
+    import pyarrow as pa
+
+    if ds._indices is not None or any(
+            not isinstance(i, str) for ids in id_sets for i in ids):
+        return None
+    table = ds.data
+    table = getattr(table, 'table', table)
+    masks = [np.zeros(len(ds), dtype=bool) for _ in id_sets]
+    longest, nulls = [0], [0]
+
+    def match(start, part):
+        cells = part.column('cell_id').combine_chunks()
+        nulls[0] += cells.null_count
+        # '<part0>_<part1>' of '<part0>_<part1>_...', '<cell id>_' of a cell
+        # id without '_' (as np.char.partition gives them)
+        head = pc.extract_regex(
+            cells, r'^(?P<head>[^_]*(?:_[^_]*)?)').field('head')
+        batch = pc.if_else(pc.match_substring(head, '_'), head,
+                           pc.binary_join_element_wise(head, '', '_'))
+        if len(batch):
+            longest[0] = max(longest[0],
+                             int(pc.max(pc.utf8_length(batch)).as_py() or 0))
+        for mask, ids in zip(masks, id_sets):
+            if ids:
+                found = pc.is_in(batch, value_set=pa.array(
+                    sorted(ids), type=pa.string()).cast(batch.type))
+                mask[start:start + part.num_rows] = np.asarray(
+                    pc.fill_null(found, False).to_numpy(
+                        zero_copy_only=False), dtype=bool)
+
+    read_groups('batch ids of the cell ids', table, ['cell_id'], group_rows,
+                None, dataset_threads(ds), match)
+    if nulls[0]:
+        return None
+    long_ids = sorted(i for ids in id_sets for i in ids if len(i) > longest[0])
+    if len(ds) and long_ids:
+        logger.warning(
+            f"The batch ids {long_ids} are longer than every batch id of the "
+            "dataset: the test and validation rows are found from the cell "
+            "ids as a numpy array of strings, as before.")
+        return None
+    return masks
+
+
 def _check_split_excludes_heldout(args: dict,
                                   ds: datasets.Dataset,
                                   index_lists: list,
@@ -468,13 +530,18 @@ def prepare_dataset(args: dict, train_mode: bool = False):
         ds.set_format(type="torch", columns=cols, output_all_columns=False)
         return ds, None, None
 
-    # Vectorized batch_id extraction
-    cell_ids = np.asarray(ds['cell_id'], dtype='U')  # zero-copy from Arrow buffers
-    batch_ids = _batch_ids_from_cell_ids(cell_ids)  # "<part0>_<part1>"
+    # Rows of the test and validation batches, on the Arrow cell ids
+    masks = _batch_id_masks(ds, [test_set, val_set])
+    if masks is not None:
+        test_mask, val_mask = masks
+    else:
+        # Vectorized batch_id extraction
+        cell_ids = np.asarray(ds['cell_id'], dtype='U')  # zero-copy from Arrow buffers
+        batch_ids = _batch_ids_from_cell_ids(cell_ids)  # "<part0>_<part1>"
 
-    # Masks -> indices (single pass)
-    test_mask = np.isin(batch_ids, np.fromiter(test_set, dtype=batch_ids.dtype)) if test_set else np.zeros(len(batch_ids), dtype=bool)
-    val_mask  = np.isin(batch_ids, np.fromiter(val_set,  dtype=batch_ids.dtype)) if val_set  else np.zeros(len(batch_ids), dtype=bool)
+        # Masks -> indices (single pass)
+        test_mask = np.isin(batch_ids, np.fromiter(test_set, dtype=batch_ids.dtype)) if test_set else np.zeros(len(batch_ids), dtype=bool)
+        val_mask  = np.isin(batch_ids, np.fromiter(val_set,  dtype=batch_ids.dtype)) if val_set  else np.zeros(len(batch_ids), dtype=bool)
     train_mask = ~(test_mask | val_mask)
 
     train_idx = np.nonzero(train_mask)[0]

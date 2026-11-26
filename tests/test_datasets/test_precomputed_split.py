@@ -375,3 +375,98 @@ def test_split_of_int64_arrays(tmp_path):
                  precomputed_split=str(tmp_path / 'heldout.pkl'))
     with pytest.raises(ValueError, match='belong to test or validation'):
         prepare_dataset(args, train_mode=True)
+
+
+def _numpy_batch_masks(ds, id_sets):
+    # The test and validation masks as prepare_dataset computed them from
+    # the cell ids made into a numpy array of strings
+    import numpy as np
+
+    from terra.datasets.utils import _batch_ids_from_cell_ids
+    batch_ids = _batch_ids_from_cell_ids(np.asarray(ds['cell_id'], dtype='U'))
+    return [np.isin(batch_ids, np.fromiter(s, dtype=batch_ids.dtype)) if s
+            else np.zeros(len(batch_ids), dtype=bool) for s in id_sets]
+
+
+BATCH_CELL_IDS = (CELL_IDS * 3 + [
+    '1_batch10_0', '1_batch1', 'x-1_batch1_0', '1', '1__x', '', '_',
+    'é_Ж_1', '1_batch1__2', '3_batch0_1_2'])
+
+
+@pytest.mark.parametrize('id_sets', [
+    [{'1_batch1'}, {'2_batch2'}],
+    [{'1_batch1', '2_batch0'}, set()],
+    [set(), {'1_batch10', 'x-1_batch1'}],
+    [{'1_', '_'}, {'é_Ж', '1_batch1_0', '1_batch', 'nope_x'}],
+    [set(), set()],
+])
+def test_batch_id_masks_are_those_of_numpy(tmp_path, monkeypatch, id_sets):
+    # The rows of the test and validation batches are found on the Arrow cell
+    # ids, a group of rows at a time read ahead, with the masks of the numpy
+    # computation (also for cell ids with fewer or more '_')
+    from datasets import load_from_disk
+
+    from terra.datasets import prefetch as P
+    from terra.datasets.utils import _batch_id_masks
+    real = P._read_range
+    calls = []
+
+    def read(scratch, address, size):
+        calls.append((address, size))
+        real(scratch, address, size)
+    monkeypatch.setattr(P, '_read_range', read)
+    ds = _dataset(BATCH_CELL_IDS)
+    ds.save_to_disk(tmp_path / 'ds', num_shards=3)
+    loaded = load_from_disk(str(tmp_path / 'ds'))
+    expected = [m.tolist() for m in _numpy_batch_masks(ds, id_sets)]
+    for threads in ('0', '4'):
+        monkeypatch.setenv('TERRA_PREFETCH_THREADS', threads)
+        for data in (ds, loaded):
+            for group_rows in (1, 7, 262_144):
+                calls.clear()
+                got = _batch_id_masks(data, id_sets, group_rows=group_rows)
+                assert [m.tolist() for m in got] == expected
+                assert bool(calls) == (threads == '4' and data is loaded)
+    assert not [t for t in __import__('threading').enumerate()
+                if t.name.startswith('terra-prefetch')]
+
+
+def test_batch_id_masks_left_to_numpy(caplog):
+    # Ids that numpy would cut to the length of the longest batch id, ids
+    # that are not strings, missing cell ids and selections are matched with
+    # numpy, as before
+    from terra.datasets.utils import _batch_id_masks
+    ds = _dataset()
+    with caplog.at_level(logging.WARNING, logger='terra.datasets.utils'):
+        assert _batch_id_masks(ds, [{'1_batch1_longer_than_any'}, set()]) is None
+    assert 'longer than every batch id' in caplog.text
+    assert _batch_id_masks(ds, [{1}, set()]) is None
+    assert _batch_id_masks(ds.select([3, 1]), [{'1_batch1'}, set()]) is None
+    assert _batch_id_masks(_dataset(CELL_IDS[:3] + [None]),
+                           [{'1_batch0'}, set()]) is None
+    assert [m.tolist() for m in _batch_id_masks(
+        _dataset([]), [{'1_batch0'}, set()])] == [[], []]
+
+
+def test_prepare_dataset_test_and_validation_batches(tmp_path, monkeypatch):
+    # prepare_dataset without a precomputed split selects the rows of the
+    # test and validation batches as before, also when they are left to numpy
+    from datasets import load_from_disk
+
+    from terra.datasets import utils as U
+    ds = _dataset(BATCH_CELL_IDS)
+    ds.save_to_disk(tmp_path / 'ds', num_shards=3)
+    test_ids, val_ids = ['1_batch1', 'x-1_batch1'], ['2_batch0', '1_']
+    test, val = _numpy_batch_masks(load_from_disk(str(tmp_path / 'ds')),
+                                   [set(test_ids), set(val_ids)])
+    expected = [[i for i, m in enumerate(mask) if m]
+                for mask in (~(test | val), val, test)]
+    args = _args(tmp_path / 'ds', test_batch_ids=test_ids,
+                 val_batch_ids=val_ids)
+    for numpy_path in (False, True):
+        if numpy_path:
+            monkeypatch.setattr(U, '_batch_id_masks', lambda *a, **k: None)
+        for train_mode in (False, True):
+            splits = prepare_dataset(args, train_mode=train_mode)
+            assert [s.with_format(None)['tokens'] for s in splits] == [
+                [[i + 2, i + 3] for i in rows] for rows in expected]

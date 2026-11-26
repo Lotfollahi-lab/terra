@@ -148,6 +148,11 @@ and this project adheres to [Semantic Versioning][].
         the fingerprint of the selection, and frees the list right after
         reading it: reading and applying the 96M-row corpus split took 111 s
         on an M1, now 10 s.
+    -   Without a precomputed split, `prepare_dataset` finds the rows of
+        the test and validation batches on the Arrow cell ids, a group of
+        rows at a time with the next record batches read ahead, instead of
+        making every cell id of the dataset a Python string and then numpy
+        arrays of strings; the rows are the same.
     -   The length-grouped sampler sorts the megabatches of integer lengths
         with numpy, in the same order (equal lengths keep their order in the
         permutation), and makes only a rank's indices Python ints: an epoch
