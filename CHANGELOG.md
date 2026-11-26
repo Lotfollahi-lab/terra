@@ -142,6 +142,11 @@ and this project adheres to [Semantic Versioning][].
     -   The layout lengths of rows with the same number of segments are
         summed as a matrix: the pass over the 112.6M-row corpus takes about
         a third of the CPU time.
+    -   `prepare_dataset` selects the rows of a precomputed split from an
+        int64 array, without `datasets` hashing the list of row numbers for
+        the fingerprint of the selection, and frees the list right after
+        reading it: reading and applying the 96M-row corpus split took 111 s
+        on an M1, now 10 s.
 -   Faster inference with the same results:
     -   `embed_dataset`, `gene_embed_dataset`, `infer` and
         `infer_token_distance` compute the cell-only context on the special

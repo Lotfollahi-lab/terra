@@ -155,12 +155,42 @@ def load_precomputed_split(file_path: str, dataset: datasets.Dataset):
     return _read_precomputed_split(file_path, dataset)[0]
 
 
-def _read_precomputed_split(file_path: str, dataset: datasets.Dataset):
-    """The indices of a precomputed split and its record (None if legacy)."""
+def _row_arrays(indices):
+    """
+    Row numbers of a precomputed split (a list of them, or one list per
+    epoch) as int64 arrays, which hold the same rows. While a list of the
+    96M row numbers of a training split is alive, every full garbage
+    collection walks its items (seconds each). Lists of other values are
+    returned as they are.
+    """
+    import array
+
+    def to_array(rows):
+        if not isinstance(rows, list):
+            return rows
+        try:
+            return np.frombuffer(array.array('q', rows), dtype=np.int64)
+        except (TypeError, OverflowError):
+            return rows
+    if (isinstance(indices, list) and indices
+            and isinstance(indices[0], (list, np.ndarray))):
+        return [to_array(rows) for rows in indices]
+    return to_array(indices)
+
+
+def _read_precomputed_split(file_path: str, dataset: datasets.Dataset,
+                            as_arrays: bool = False):
+    """
+    The indices of a precomputed split (int64 arrays with `as_arrays`, see
+    `_row_arrays`) and the rest of its record (None if legacy).
+    """
     with open(file_path, 'rb') as f:
         split = pickle.load(f)
     if (isinstance(split, dict)
             and split.get('format') == PRECOMPUTED_SPLIT_FORMAT):
+        indices = split.pop('indices')
+        if as_arrays:
+            indices = _row_arrays(indices)
         if split['n_rows'] != len(dataset):
             raise ValueError(
                 f"The precomputed split '{file_path}' was made for a dataset "
@@ -177,13 +207,94 @@ def _read_precomputed_split(file_path: str, dataset: datasets.Dataset):
                     f"{len(cell_ids)} recorded rows hold other cells (e.g. "
                     "the dataset was re-tokenized and its row order "
                     "changed). Rebuild the split from this dataset.")
-        return split['indices'], split
+        return indices, split
     logger.warning(
         f"The precomputed split '{file_path}' is a bare list of row numbers, "
         "which cannot be checked against the dataset: if the dataset was "
         "re-tokenized since, its rows may hold other cells. Write splits with "
         "terra.datasets.utils.save_precomputed_split to have them checked.")
-    return split, None
+    return (_row_arrays(split) if as_arrays else split), None
+
+
+def _rows_fingerprint(ds: datasets.Dataset, rows: np.ndarray) -> str:
+    """
+    Fingerprint of the selection of `rows` (int64) of `ds`: a hash of the
+    dataset's fingerprint and the row numbers (as datasets derives the
+    fingerprint of a transform from the dataset's and its arguments).
+    """
+    try:
+        import xxhash
+        digest = xxhash.xxh64()
+    except ImportError:  # a dependency of datasets
+        import hashlib
+        digest = hashlib.blake2b(digest_size=8)
+    digest.update(f'terra.select:{ds._fingerprint}:'.encode())
+    digest.update(np.ascontiguousarray(rows, dtype=np.int64).data)
+    return digest.hexdigest()
+
+
+def _select_rows(ds: datasets.Dataset, indices) -> datasets.Dataset:
+    """
+    `ds.select(indices)` for many row numbers (e.g. the 96M rows of a
+    training split): the same rows in the same order, with the format of
+    `ds`.
+
+    For a list, `Dataset.select` hashes the list for the fingerprint of the
+    new dataset (about 70-90 s for 96M rows) and converts it several times
+    in Python. Here the row numbers become an int64 array, the fingerprint
+    is a hash of the dataset's fingerprint and the row numbers, and the
+    indices mapping is made from the array as `select` makes it from the
+    list. Contiguous (a slice of the table), empty and out-of-range
+    selections go through `Dataset.select` with that fingerprint, and other
+    kinds of indices (ranges, iterators, Arrow arrays) through
+    `Dataset.select` as they are.
+    """
+    import array
+
+    if isinstance(indices, np.ndarray):
+        rows = indices
+    elif isinstance(indices, list):
+        try:
+            rows = np.frombuffer(array.array('q', indices), dtype=np.int64)
+        except (TypeError, OverflowError):  # not integers: select raises
+            return ds.select(indices)
+    else:
+        return ds.select(indices)
+    if rows.ndim != 1 or rows.dtype.kind not in 'iu':
+        return ds.select(indices)
+    if rows.dtype != np.int64:
+        if (rows.size and rows.dtype.kind == 'u'
+                and rows.max() > np.iinfo(np.int64).max):
+            return ds.select(indices)
+        rows = rows.astype(np.int64)
+    fingerprint = _rows_fingerprint(ds, rows)
+    n = len(ds)
+    if (n == 0 or rows.size == 0 or len(ds.list_indexes()) > 0
+            or rows.min() < 0 or rows.max() >= n):
+        return ds.select(indices, new_fingerprint=fingerprint)
+    if (rows[-1] - rows[0] == rows.size - 1
+            and np.array_equal(rows, np.arange(rows[0], rows[-1] + 1))):
+        # Contiguous rows: a slice of the table, as select makes it
+        return ds.select(range(int(rows[0]), int(rows[-1]) + 1),
+                         new_fingerprint=fingerprint)
+    try:
+        from datasets.arrow_dataset import transmit_format
+        from datasets.table import InMemoryTable
+    except ImportError:
+        return ds.select(indices, new_fingerprint=fingerprint)
+
+    def with_indices_mapping(dataset):
+        import pyarrow as pa
+        mapping = pa.array(rows.astype(np.uint64))
+        if dataset._indices is not None:
+            mapping = dataset._indices.column(0).take(mapping)
+        return datasets.Dataset(
+            dataset._data, info=dataset.info.copy(), split=dataset.split,
+            indices_table=InMemoryTable(pa.table({'indices': mapping})),
+            fingerprint=fingerprint)
+
+    # transmit_format gives it the format of `ds`, as for `select`
+    return transmit_format(with_indices_mapping)(ds)
 
 
 def _heldout_row_mask(ds: datasets.Dataset,
@@ -300,11 +411,12 @@ def prepare_dataset(args: dict, train_mode: bool = False):
     # Early outs with precomputed splits
     if args['data'].get('precomputed_epoch_splits'):
         file_path = args['data']['precomputed_epoch_splits']
-        epoch_indices, record = _read_precomputed_split(file_path, ds)
+        epoch_indices, record = _read_precomputed_split(file_path, ds,
+                                                        as_arrays=True)
         if train_mode:
             _check_split_excludes_heldout(args, ds, epoch_indices, file_path,
                                           record)
-        splits = [ds.select(idx) for idx in epoch_indices]
+        splits = [_select_rows(ds, idx) for idx in epoch_indices]
         # Drop cell_id if training
         if train_mode and 'cell_id' in splits[0].column_names:
             splits = [s.remove_columns(['cell_id']) for s in splits]
@@ -315,11 +427,12 @@ def prepare_dataset(args: dict, train_mode: bool = False):
         return splits, None, None
     if args['data'].get('precomputed_split'):
         file_path = args['data']['precomputed_split']
-        indices, record = _read_precomputed_split(file_path, ds)
+        indices, record = _read_precomputed_split(file_path, ds,
+                                                  as_arrays=True)
         if train_mode:
             _check_split_excludes_heldout(args, ds, [indices], file_path,
                                           record)
-        ds = ds.select(indices)
+        ds = _select_rows(ds, indices)
         # Drop cell_id if training
         if train_mode and 'cell_id' in ds.column_names:
             ds = ds.remove_columns(['cell_id'])
@@ -350,13 +463,13 @@ def prepare_dataset(args: dict, train_mode: bool = False):
     val_mask  = np.isin(batch_ids, np.fromiter(val_set,  dtype=batch_ids.dtype)) if val_set  else np.zeros(len(batch_ids), dtype=bool)
     train_mask = ~(test_mask | val_mask)
 
-    train_idx = np.nonzero(train_mask)[0].tolist()
-    val_idx   = np.nonzero(val_mask)[0].tolist()
-    test_idx  = np.nonzero(test_mask)[0].tolist()
+    train_idx = np.nonzero(train_mask)[0]
+    val_idx   = np.nonzero(val_mask)[0]
+    test_idx  = np.nonzero(test_mask)[0]
 
-    train_ds = ds.select(train_idx)
-    val_ds   = ds.select(val_idx)
-    test_ds  = ds.select(test_idx)
+    train_ds = _select_rows(ds, train_idx)
+    val_ds   = _select_rows(ds, val_idx)
+    test_ds  = _select_rows(ds, test_idx)
 
     # Now drop cell_id for training if requested
     if train_mode and 'cell_id' in train_ds.column_names:
