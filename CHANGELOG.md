@@ -132,13 +132,14 @@ and this project adheres to [Semantic Versioning][].
         read per record batch, 115,488 on the 112.6M-row corpus).
     -   The passes that remain (the lengths of the layout a model reads,
         the scan of the segment lengths of datasets without a usable record,
-        the checks of precomputed splits and lengths lists) read the record
-        batches they need ahead in parallel threads, 64 by default
-        (`TERRA_PREFETCH_THREADS`; 0 turns it off), so that on a network file
-        system with a cold cache the reads overlap instead of waiting for one
-        another. Full passes log their progress and an estimate of the time
-        left; a selection of rows reads only the record batches that hold
-        them.
+        the checks of precomputed splits and lengths lists, and the scan of
+        the cell ids for held-out batches that a training split does not
+        record) read the record batches they need ahead in parallel
+        threads, 64 by default (`TERRA_PREFETCH_THREADS`; 0 turns it off),
+        so that on a network file system with a cold cache the reads overlap
+        instead of waiting for one another. Full passes log their progress
+        and an estimate of the time left; a selection of rows reads only the
+        record batches that hold them.
     -   The layout lengths of rows with the same number of segments are
         summed as a matrix: the pass over the 112.6M-row corpus takes about
         a third of the CPU time.

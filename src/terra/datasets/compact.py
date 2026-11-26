@@ -57,7 +57,7 @@ import logging
 
 import numpy as np
 
-from .prefetch import (PassLog, Prefetcher, TableRanges, dataset_threads,
+from .prefetch import (TableRanges, dataset_threads, read_groups,
                        read_rows_ahead)
 
 logger = logging.getLogger(__name__)
@@ -366,7 +366,7 @@ def data_segment_length(dataset, group_rows: int = 262_144,
             best['n'] = int(n_max)
             best['row'] = start + int(pc.index(n_seg, n_max).as_py())
 
-    _read_groups('data_segment_length (segment lengths scan)', table,
+    read_groups('data_segment_length (segment lengths scan)', table,
                  ['segment_lengths'], group_rows, None,
                  dataset_threads(dataset, threads), scan,
                  own_buffers_only=True)
@@ -374,45 +374,6 @@ def data_segment_length(dataset, group_rows: int = 262_144,
         return None
     mis = int(table.column('model_input_size')[best['row']].as_py())
     return int(mis / best['n'])
-
-
-def _read_groups(name: str, table, columns, group_rows: int,
-                 selected: np.ndarray | None, threads: int, compute,
-                 own_buffers_only: bool = False):
-    """
-    Call `compute(start, part)` on the groups of `group_rows` rows of a
-    pyarrow `table` in order (`part`: the group's slice of `columns`),
-    leaving out groups without `selected` rows (if given). The record
-    batches of the next groups are read ahead with `threads` threads (of
-    `columns`, only their own buffers with `own_buffers_only`, e.g. the
-    offsets of a list column). Logs the pass (`PassLog`).
-    """
-    starts = np.arange(0, table.num_rows, group_rows, dtype=np.int64)
-    if selected is not None and len(starts):
-        holds = np.zeros(len(starts), dtype=bool)
-        for i in range(0, len(selected), 1 << 24):
-            holds[np.asarray(selected[i:i + (1 << 24)], dtype=np.int64)
-                  // group_rows] = True
-        starts = starts[holds]
-    sizes = np.minimum(starts + group_rows, table.num_rows) - starts
-    ranges = TableRanges(table, columns, own_buffers_only)
-    batches = np.zeros(ranges.n_chunks, dtype=bool)
-    for start in starts:
-        chunks = ranges.chunks_of_rows(int(start), int(start) + group_rows)
-        batches[chunks.start:chunks.stop] = True
-    log = PassLog(name, int(sizes.sum()), int(batches.sum()), threads)
-    part_table = table.select(columns)
-    done = 0
-    with Prefetcher(threads) as prefetcher:
-        for k in prefetcher.steps(
-                len(starts),
-                lambda k: ranges.rows(int(starts[k]),
-                                      int(starts[k]) + group_rows)):
-            start = int(starts[k])
-            compute(start, part_table.slice(start, group_rows))
-            done += int(sizes[k])
-            log.update(done)
-    log.done()
 
 
 def _layout_slicing(stride: int, seq_len_cell: int, n_segments: int,
@@ -612,7 +573,7 @@ def layout_n_nonzero_tokens(dataset,
             nnz[start:start + part.num_rows] = part.column(
                 'n_nonzero_tokens').to_numpy()
 
-        _read_groups('layout_n_nonzero_tokens (stored n_nonzero_tokens)',
+        read_groups('layout_n_nonzero_tokens (stored n_nonzero_tokens)',
                      full_table, ['n_nonzero_tokens'], group_rows, selected,
                      threads, read_nnz)
         return nnz if selected is None else nnz[selected]
@@ -638,7 +599,7 @@ def layout_n_nonzero_tokens(dataset,
             part, full_table, np.arange(start, start + part.num_rows),
             **kwargs)
 
-    _read_groups(f'layout_n_nonzero_tokens ({int(n_segments)} x '
+    read_groups(f'layout_n_nonzero_tokens ({int(n_segments)} x '
                  f'{seq_len_cell} of {stride})', meta, columns, group_rows,
                  selected, threads, count)
     return counts if selected is None else counts[selected]

@@ -375,6 +375,45 @@ def read_dataset_rows_ahead(dataset, columns, positions,
     read_rows_ahead(TableRanges(table, columns), positions, threads)
 
 
+def read_groups(name: str, table, columns, group_rows: int,
+                 selected: np.ndarray | None, threads: int, compute,
+                 own_buffers_only: bool = False):
+    """
+    Call `compute(start, part)` on the groups of `group_rows` rows of a
+    pyarrow `table` in order (`part`: the group's slice of `columns`),
+    leaving out groups without `selected` rows (if given). The record
+    batches of the next groups are read ahead with `threads` threads (of
+    `columns`, only their own buffers with `own_buffers_only`, e.g. the
+    offsets of a list column). Logs the pass (`PassLog`).
+    """
+    starts = np.arange(0, table.num_rows, group_rows, dtype=np.int64)
+    if selected is not None and len(starts):
+        holds = np.zeros(len(starts), dtype=bool)
+        for i in range(0, len(selected), 1 << 24):
+            holds[np.asarray(selected[i:i + (1 << 24)], dtype=np.int64)
+                  // group_rows] = True
+        starts = starts[holds]
+    sizes = np.minimum(starts + group_rows, table.num_rows) - starts
+    ranges = TableRanges(table, columns, own_buffers_only)
+    batches = np.zeros(ranges.n_chunks, dtype=bool)
+    for start in starts:
+        chunks = ranges.chunks_of_rows(int(start), int(start) + group_rows)
+        batches[chunks.start:chunks.stop] = True
+    log = PassLog(name, int(sizes.sum()), int(batches.sum()), threads)
+    part_table = table.select(columns)
+    done = 0
+    with Prefetcher(threads) as prefetcher:
+        for k in prefetcher.steps(
+                len(starts),
+                lambda k: ranges.rows(int(starts[k]),
+                                      int(starts[k]) + group_rows)):
+            start = int(starts[k])
+            compute(start, part_table.slice(start, group_rows))
+            done += int(sizes[k])
+            log.update(done)
+    log.done()
+
+
 class PassLog:
     """
     Log lines of a pass over the rows of a table: a first line (rows,

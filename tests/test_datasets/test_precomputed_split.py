@@ -305,6 +305,42 @@ def test_prepare_dataset_does_not_hash_the_split(tmp_path, monkeypatch):
         assert len(val) == len(test) == 500
 
 
+def test_heldout_scan_reads_ahead(tmp_path, monkeypatch):
+    # The scan of every cell id (a split that does not record the held-out
+    # batches) reads the record batches of the next groups of rows ahead
+    from datasets import load_from_disk
+
+    from terra.datasets import prefetch as P
+    from terra.datasets.utils import _heldout_row_mask
+    real = P._read_range
+    calls = []
+
+    def read(scratch, address, size):
+        calls.append((address, size))
+        real(scratch, address, size)
+    monkeypatch.setattr(P, '_read_range', read)
+    cell_ids = CELL_IDS * 5 + ['1_batch10_0', '1_batch1', 'x-1_batch1_0']
+    ds = _dataset(cell_ids)
+    ds.save_to_disk(tmp_path / 'ds', num_shards=4)
+    loaded = load_from_disk(str(tmp_path / 'ds'))
+    heldout = {'1_batch1', '2_batch2', 'x-1_batch1'}
+    # the reference: the batch id rule on a selection with an indices
+    # mapping (the rows in reverse order), which is not scanned by groups
+    reverse = ds.select(list(range(len(ds)))[::-1])
+    assert reverse._indices is not None
+    expected = _heldout_row_mask(reverse, heldout)[::-1].tolist()
+    assert sum(expected) == 42
+    for threads in ('0', '4'):
+        monkeypatch.setenv('TERRA_PREFETCH_THREADS', threads)
+        for group_rows in (1, 7, 262_144):
+            calls.clear()
+            got = _heldout_row_mask(loaded, heldout, group_rows=group_rows)
+            assert got.tolist() == expected
+            assert bool(calls) == (threads == '4')
+    assert not [t for t in __import__('threading').enumerate()
+                if t.name.startswith('terra-prefetch')]
+
+
 def test_split_of_int64_arrays(tmp_path):
     # A split whose row numbers were saved as int64 arrays (nothing to
     # convert from millions of unpickled Python ints) selects the same rows

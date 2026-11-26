@@ -12,7 +12,7 @@ import pyarrow.compute as pc
 from datasets import load_from_disk
 
 from .compact import is_compact
-from .prefetch import read_dataset_rows_ahead
+from .prefetch import dataset_threads, read_dataset_rows_ahead, read_groups
 
 
 logger = logging.getLogger(__name__)
@@ -299,18 +299,32 @@ def _select_rows(ds: datasets.Dataset, indices) -> datasets.Dataset:
 
 def _heldout_row_mask(ds: datasets.Dataset,
                       heldout: set,
-                      chunk_size: int = 1_000_000) -> np.ndarray:
+                      chunk_size: int = 1_000_000,
+                      group_rows: int = 262_144) -> np.ndarray:
     """Rows of `ds` whose batch id (see `_batch_ids_from_cell_ids`) is held out."""
     if ds._indices is None:
         # Vectorized on the Arrow column: batch ids have one '_', and a cell
-        # id belongs to batch b if it is b or starts with b + '_'
+        # id belongs to batch b if it is b or starts with b + '_'. A group of
+        # rows at a time, the record batches of the next groups read ahead
+        # (terra.datasets.prefetch)
         ids = sorted(b for b in heldout if b.count('_') == 1)
         if not ids:
             return np.zeros(len(ds), dtype=bool)
         pattern = '^(?:' + '|'.join(re.escape(b) for b in ids) + ')(?:_|$)'
-        matches = pc.match_substring_regex(ds.data.column('cell_id'), pattern)
-        return np.asarray(pc.fill_null(matches, False).to_numpy(
-            zero_copy_only=False), dtype=bool)
+        table = ds.data
+        table = getattr(table, 'table', table)
+        mask = np.zeros(len(ds), dtype=bool)
+
+        def match(start, part):
+            matches = pc.match_substring_regex(part.column('cell_id'),
+                                               pattern)
+            mask[start:start + part.num_rows] = np.asarray(
+                pc.fill_null(matches, False).to_numpy(zero_copy_only=False),
+                dtype=bool)
+
+        read_groups('held-out batch scan of the cell ids', table, ['cell_id'],
+                    group_rows, None, dataset_threads(ds), match)
+        return mask
     heldout_arr = np.array(sorted(heldout), dtype='U')
     cell_id_ds = ds.select_columns(['cell_id'])
     mask = np.zeros(len(ds), dtype=bool)
