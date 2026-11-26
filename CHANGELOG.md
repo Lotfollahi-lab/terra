@@ -124,6 +124,12 @@ and this project adheres to [Semantic Versioning][].
 
 ### Changed
 
+-   Faster start-up of training and inference on large compact corpora,
+    with the same results:
+    -   The segment length that a compact dataset must be read with is taken
+        from its tokenizer record and the Arrow metadata when every row has
+        `n_neighs + 1` segments, instead of from a scan of every row (one
+        read per record batch, 115,488 on the 112.6M-row corpus).
 -   Faster inference with the same results:
     -   `embed_dataset`, `gene_embed_dataset`, `infer` and
         `infer_token_distance` compute the cell-only context on the special
