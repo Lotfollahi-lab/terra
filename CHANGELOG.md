@@ -147,6 +147,10 @@ and this project adheres to [Semantic Versioning][].
         the fingerprint of the selection, and frees the list right after
         reading it: reading and applying the 96M-row corpus split took 111 s
         on an M1, now 10 s.
+    -   The length-grouped sampler sorts the megabatches of integer lengths
+        with numpy, in the same order (equal lengths keep their order in the
+        permutation), and makes only a rank's indices Python ints: an epoch
+        order of the 96M-cell split took 67 s on an M1, now 4-14 s.
 -   Faster inference with the same results:
     -   `embed_dataset`, `gene_embed_dataset`, `infer` and
         `infer_token_distance` compute the cell-only context on the special

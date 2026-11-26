@@ -4,6 +4,7 @@ import math
 import time
 from collections.abc import Iterator
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch.utils.data import Dataset, DataLoader
@@ -94,15 +95,33 @@ class CustomDistributedLengthGroupedSampler(DistributedSampler):
         self.seed = seed
         self.lengths = self.cell_dataset.n_nz_tokens
         self.mega_batch_mult_max = mega_batch_mult_max
+        # The lengths as an integer numpy array (made at the first epoch,
+        # again if self.lengths is set to another object)
+        self._length_source = self._length_array = None
 
     def __iter__(self) -> Iterator:
         # Deterministically shuffle based on epoch and seed
         g = torch.Generator()
         g.manual_seed(self.seed + self.epoch)
 
-        indices = self._get_length_grouped_indices(
+        indices = self._length_grouped_order(
             generator=g,
             mega_batch_mult_max=self.mega_batch_mult_max)
+
+        if isinstance(indices, np.ndarray):
+            # The same steps on the array: only this rank's indices become
+            # Python ints (a list of all 96M cells of the corpus split costs
+            # seconds to make, subsample and free)
+            if not self.drop_last:
+                indices = np.concatenate(
+                    [indices, indices[:(self.total_size - len(indices))]])
+            else:
+                indices = indices[:self.total_size]
+            assert len(indices) == self.total_size
+            indices = indices[
+                self.rank:self.total_size:self.num_replicas].tolist()
+            assert len(indices) == self.num_samples
+            return iter(indices)
 
         if not self.drop_last:
             # Add extra samples to make it evenly divisible
@@ -134,6 +153,22 @@ class CustomDistributedLengthGroupedSampler(DistributedSampler):
         first, so that an OOM error would happen earlier rather than
         later.
         """
+        indices = self._length_grouped_order(
+            mega_batch_mult, generator, mega_batch_mult_max)
+        if isinstance(indices, np.ndarray):
+            indices = indices.tolist()
+        return indices
+
+    def _length_grouped_order(self,
+                              mega_batch_mult: int | None = None,
+                              generator: torch.Generator | None = None,
+                              mega_batch_mult_max: int = 1000,
+                              ) -> np.ndarray | list[int]:
+        """
+        `_get_length_grouped_indices`, as an int64 array for integer
+        lengths (sorted with numpy, `_sorted_megabatches`), else as a list
+        (sorted in Python).
+        """
         #t0 = time.perf_counter()
 
         if mega_batch_mult is None:
@@ -150,6 +185,10 @@ class CustomDistributedLengthGroupedSampler(DistributedSampler):
         # sampler will set the random seed for torch.
         indices = torch.randperm(len(self.lengths), generator=generator)
         megabatch_size = mega_batch_mult * self.batch_size
+        lengths = self._integer_lengths()
+        if lengths is not None and len(lengths):
+            return _sorted_megabatches(indices.numpy(), lengths,
+                                       megabatch_size)
         megabatches = [
             indices[i : i + megabatch_size].tolist()
             for i in range(0, len(self.lengths), megabatch_size)]
@@ -175,6 +214,59 @@ class CustomDistributedLengthGroupedSampler(DistributedSampler):
         #elapsed_ms = (t1 - t0) * 1000
 
         return indices
+
+    def _integer_lengths(self) -> np.ndarray | None:
+        """
+        The lengths as a 1-D integer numpy array, or None if they are not
+        integers whose negations are int64 (they are then sorted in Python).
+        Converted once per lengths object (`self.lengths`; a list of the 96M
+        cells of the corpus split takes seconds to convert).
+        """
+        if self._length_source is None or (
+                self._length_source[0] is not self.lengths):
+            try:
+                lengths = np.asarray(self.lengths)
+            except Exception:
+                lengths = None
+            int64 = np.iinfo(np.int64)
+            if (lengths is None or lengths.ndim != 1
+                    or lengths.dtype.kind not in 'iu'
+                    or len(lengths) != len(self.lengths)
+                    or (lengths.size and not (
+                        int(lengths.min()) > int64.min
+                        and int(lengths.max()) <= int64.max))):
+                lengths = None
+            # (a tuple: `self.lengths` may be None)
+            self._length_source = (self.lengths,)
+            self._length_array = lengths
+        return self._length_array
+
+
+def _sorted_megabatches(perm: np.ndarray, lengths: np.ndarray,
+                        megabatch_size: int) -> np.ndarray:
+    """
+    `_get_length_grouped_indices` of integer `lengths` with numpy, in the
+    same order: the permutation `perm` cut into megabatches, each sorted by
+    descending length with equal lengths in the order of the permutation
+    (Python's `sorted(..., reverse=True)` is stable, as is an argsort of the
+    negated lengths with kind='stable'), then the first element of the
+    megabatch whose first element is the longest (the first such megabatch,
+    as `torch.argmax`) swapped with the first element of all.
+    """
+    n = len(perm)
+    order = np.empty(n, dtype=np.int64)
+    for start in range(0, n, megabatch_size):
+        megabatch = perm[start:start + megabatch_size]
+        keys = -lengths[megabatch].astype(np.int64)
+        if keys.min() >= -32768 and keys.max() <= 32767:
+            keys = keys.astype(np.int16)  # sorted by a (stable) radix sort
+        order[start:start + len(megabatch)] = megabatch[
+            np.argsort(keys, kind='stable')]
+    maximums = torch.from_numpy(lengths[order[::megabatch_size]].astype(
+        np.int64))
+    first = int(torch.argmax(maximums).item()) * megabatch_size
+    order[0], order[first] = order[first], order[0]
+    return order
 
 
 def init_dataloader_and_sampler(cell_dataset: CellBaseDataset,
