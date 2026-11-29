@@ -2216,13 +2216,15 @@ class GeneTransformerCountEncoder(GeneTransformerBaseEncoder):
                         value_emb.dtype)
                 value_emb[:, :self.n_special_tokens, :] = sp_value_embed
             else:
-                # Assign padding to 0 counts
+                # Assign padding to 0 counts, also in batches without any
+                # (an all-False mask leaves the values of value_emb
+                # unchanged): DDP with static_graph=True needs
+                # special_value_embed to be used in every step
                 zero_counts_mask = (batch['values'] == 0)
-                if zero_counts_mask.any():
-                    value_emb = torch.where(
-                        zero_counts_mask.unsqueeze(-1),
-                        self.special_value_embed.weight[0].expand_as(value_emb),
-                        value_emb)
+                value_emb = torch.where(
+                    zero_counts_mask.unsqueeze(-1),
+                    self.special_value_embed.weight[0].expand_as(value_emb),
+                    value_emb)
 
         elif self.count_encoding == 'mlp':
             value_emb = self.value_embed(batch['values'].unsqueeze(-1))
@@ -2348,13 +2350,12 @@ class GeneTransformerCountEncoder(GeneTransformerBaseEncoder):
                         value_emb.dtype)
                 value_emb[:, :self.n_special_tokens, :] = sp_value_embed
             else:
-                # Assign padding to 0 counts
+                # Assign padding to 0 counts (unconditionally, as in forward)
                 zero_counts_mask = (batch['values'] == 0)
-                if zero_counts_mask.any():
-                    value_emb = torch.where(
-                        zero_counts_mask.unsqueeze(-1),
-                        self.special_value_embed.weight[0].expand_as(value_emb),
-                        value_emb)
+                value_emb = torch.where(
+                    zero_counts_mask.unsqueeze(-1),
+                    self.special_value_embed.weight[0].expand_as(value_emb),
+                    value_emb)
 
         elif self.count_encoding == 'mlp':
             value_emb = self.value_embed(batch['values'].unsqueeze(-1))
@@ -2553,13 +2554,15 @@ class GeneTransformerCombinedEncoder(GeneTransformerBaseEncoder):
                         value_emb.dtype)
                 value_emb[:, :self.n_special_tokens, :] = sp_value_embed
             else:
-                # Assign padding to 0 counts
+                # Assign padding to 0 counts, also in batches without any
+                # (an all-False mask leaves the values of value_emb
+                # unchanged): DDP with static_graph=True needs
+                # special_value_embed to be used in every step
                 zero_counts_mask = (batch['values'] == 0)
-                if zero_counts_mask.any():
-                    value_emb = torch.where(
-                        zero_counts_mask.unsqueeze(-1),
-                        self.special_value_embed.weight[0].expand_as(value_emb),
-                        value_emb)
+                value_emb = torch.where(
+                    zero_counts_mask.unsqueeze(-1),
+                    self.special_value_embed.weight[0].expand_as(value_emb),
+                    value_emb)
 
         elif self.count_encoding == 'mlp':
             value_emb = self.value_embed(batch['values'].unsqueeze(-1))
@@ -2691,13 +2694,12 @@ class GeneTransformerCombinedEncoder(GeneTransformerBaseEncoder):
                         value_emb.dtype)
                 value_emb[:, :self.n_special_tokens, :] = sp_value_embed
             else:
-                # Assign padding to 0 counts
+                # Assign padding to 0 counts (unconditionally, as in forward)
                 zero_counts_mask = (batch['values'] == 0)
-                if zero_counts_mask.any():
-                    value_emb = torch.where(
-                        zero_counts_mask.unsqueeze(-1),
-                        self.special_value_embed.weight[0].expand_as(value_emb),
-                        value_emb)
+                value_emb = torch.where(
+                    zero_counts_mask.unsqueeze(-1),
+                    self.special_value_embed.weight[0].expand_as(value_emb),
+                    value_emb)
 
         elif self.count_encoding == 'mlp':
             value_emb = self.value_embed(batch['values'].unsqueeze(-1))

@@ -38,6 +38,10 @@ group.
   resumed run drew the masks and DataLoader worker seeds of epoch 0 again.
   Checkpoints now hold the states of every rank, and a run resumed from the
   end of an epoch continues exactly like the uninterrupted run.
+* value_bins with nz_spc false: the padding value embedding was used only
+  in batches with a value of 0, so DDP (static_graph=True) stopped at the
+  next step with padding after a batch without any. It is now used in every
+  step, with unchanged outputs.
 """
 
 import copy
@@ -395,6 +399,57 @@ def test_zero_fully_masked_attention_rows_keeps_training_finite(run_train):
     assert len(result['logged']) == 2 * ITERATIONS_PER_EPOCH
     assert all(torch.isfinite(torch.tensor(payload['loss']))
                for payload in result['logged'])
+
+
+def test_value_bins_batch_without_padding_keeps_the_ddp_graph(
+        run_train, monkeypatch):
+    # With value_bins and nz_spc false (as in the hst_corpus_110m_knn*
+    # configs), values of 0 (padding) get special_value_embed.weight[0]. A
+    # batch without any 0 (every segment of every cell full and read) must
+    # still use it: DDP with static_graph=True needs the same used parameters
+    # in every step, and raised "Your training graph has changed in this
+    # iteration" at the next step with padding. The first batch of epoch 0
+    # (one megabatch of BATCH_SIZE cells of the sampler's randperm with
+    # seed 0 + epoch 0) holds only full cells here.
+    n_tokens = SEQ_LEN_CELL * N_SEGMENTS
+    first_batch = torch.randperm(
+        N_CELLS, generator=torch.Generator().manual_seed(0))[:BATCH_SIZE]
+    rows = _dataset().with_format(None).to_dict()
+    for cell in first_batch.tolist():
+        rows['gene_tokens'][cell] = list(range(107, 107 + n_tokens))
+        rows['gene_expr'][cell] = [float(n_tokens - i)
+                                   for i in range(n_tokens)]
+        rows['n_nonzero_tokens'][cell] = n_tokens
+    dataset = Dataset.from_dict(rows)
+    dataset.set_format(type='torch',
+                       columns=[c for c in rows if c != 'cell_id'],
+                       output_all_columns=True)
+
+    # Whether the values of each encoder input hold no 0 (context and
+    # target encoder, in every step)
+    without_padding = []
+    init_model = T.init_model
+
+    def record_padding(**kwargs):
+        encoder, predictor = init_model(**kwargs)
+        encoder.register_forward_pre_hook(
+            lambda module, args, inputs: without_padding.append(
+                bool((inputs['batch']['values'] != 0).all())),
+            with_kwargs=True)
+        return encoder, predictor
+    monkeypatch.setattr(T, 'init_model', record_padding)
+
+    result = run_train(
+        dataset=dataset, data={'nz_spc': False},
+        meta={'special_tokens': [], 'new_spc': False,
+              'zero_fully_masked_attention_rows': True},
+        mask={'sample_segments': False, 'pad_masks_to_batch_max': True,
+              'min_context_genes': 1})
+    assert len(result['logged']) == 2 * ITERATIONS_PER_EPOCH
+    # The first step (target and context encoder) had no padding, the later
+    # steps had
+    assert without_padding[:2] == [True, True]
+    assert not any(without_padding[2:])
 
 
 def test_nonfinite_state_is_not_saved(run_train, tmp_path, monkeypatch):

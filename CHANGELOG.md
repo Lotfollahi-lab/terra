@@ -227,6 +227,11 @@ and this project adheres to [Semantic Versioning][].
 
 ### Fixed
 
+-   Pretraining with `count_encoding: value_bins` and `data.nz_spc: false`
+    (as in the `hst_corpus_110m_knn*` configurations) no longer fails or
+    hangs after a batch without padding on a GPU: the padding value
+    embedding is now used in every step, as distributed training with a
+    static graph requires. Outputs are unchanged.
 -   Layouts that do not fit the data now raise instead of misreading rows
     silently: pretraining checks the layout a cell-graph model reads
     (`seq_len_cell`, `n_segments`, `seq_len_neighborhood`,
