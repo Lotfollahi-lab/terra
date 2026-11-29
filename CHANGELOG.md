@@ -232,6 +232,13 @@ and this project adheres to [Semantic Versioning][].
     hangs after a batch without padding on a GPU: the padding value
     embedding is now used in every step, as distributed training with a
     static graph requires. Outputs are unchanged.
+-   Resuming pretraining from the latest checkpoint (`read_checkpoint: null`)
+    no longer trains the start of an epoch twice with the learning-rate,
+    weight-decay and EMA schedules set back: the latest checkpoint is now
+    written only at the end of an epoch, so a resumed run continues from the
+    last finished epoch like an uninterrupted run. Mid-epoch checkpoints are
+    still saved to their own files, as snapshots; they do not shorten a
+    resume.
 -   Layouts that do not fit the data now raise instead of misreading rows
     silently: pretraining checks the layout a cell-graph model reads
     (`seq_len_cell`, `n_segments`, `seq_len_neighborhood`,

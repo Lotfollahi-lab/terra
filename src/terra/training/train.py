@@ -1524,11 +1524,20 @@ def train(args: dict,
                 f"{' ...' if len(nonfinite) > 5 else ''}). The checkpoint "
                 "was not saved.")
         if rank == 0:
-            # Write to a temporary file and rename it, so that a job killed
-            # while saving keeps the previous checkpoint instead of leaving
-            # a truncated file that fails to load on resume
-            torch.save(save_dict, f'{latest_path}.tmp')
-            os.replace(f'{latest_path}.tmp', latest_path)
+            # '-latest', which a resume reads with read_checkpoint: null,
+            # holds end-of-epoch states only. A resume restarts the epoch of
+            # its checkpoint at iteration 0 with the schedules of the epoch
+            # start (load_checkpoint): from a mid-epoch state it would train
+            # the epoch's first iterations twice, with LR, weight decay and
+            # EMA momentum set back, while from the end of the previous
+            # epoch it continues like the uninterrupted run. Mid-epoch
+            # states are snapshots in their '-ep{epoch}_{k}' files only.
+            if iter_number is None:
+                # Write to a temporary file and rename it, so that a job
+                # killed while saving keeps the previous checkpoint instead
+                # of leaving a truncated file that fails to load on resume
+                torch.save(save_dict, f'{latest_path}.tmp')
+                os.replace(f'{latest_path}.tmp', latest_path)
             if (epoch + 1) % checkpoint_freq == 0:
                 if iter_number is None:
                     torch.save(save_dict, save_path.format(epoch=f'{epoch}'))

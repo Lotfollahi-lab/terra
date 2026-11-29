@@ -38,6 +38,11 @@ group.
   resumed run drew the masks and DataLoader worker seeds of epoch 0 again.
   Checkpoints now hold the states of every rank, and a run resumed from the
   end of an epoch continues exactly like the uninterrupted run.
+* Resume after a mid-epoch checkpoint: every checkpoint, mid-epoch ones
+  included, overwrote '-latest', and a resume restarts the epoch of its
+  checkpoint at iteration 0, so a resume with read_checkpoint null trained
+  the epoch's first iterations twice. '-latest' now holds end-of-epoch
+  states only.
 * value_bins with nz_spc false: the padding value embedding was used only
   in batches with a value of 0, so DDP (static_graph=True) stopped at the
   next step with padding after a batch without any. It is now used in every
@@ -554,6 +559,44 @@ def test_resumed_run_continues_the_uninterrupted_run(run_train, tmp_path):
 
     # Resume from the end of epoch 0: epoch 1 draws the same masks
     result = run_train(**RESUME)
+    assert len(result['logged']) == ITERATIONS_PER_EPOCH
+    assert _same_training_state(_final_state(tmp_path), uninterrupted)
+
+
+class _Killed(Exception):
+    """Stands in for a job killed during training (run limit, node failure)."""
+
+
+def test_resume_after_a_mid_epoch_checkpoint_continues_the_uninterrupted_run(
+        run_train, tmp_path, monkeypatch):
+    every_2 = {'checkpoint_freq_iter': 2}
+    run_train(state=every_2)
+    uninterrupted = _final_state(tmp_path)
+
+    # The same run, killed in epoch 1 after its mid-epoch checkpoint
+    # (iteration 2 of 4) and before the end of the epoch
+    for name in os.listdir(tmp_path / 'run'):
+        os.remove(tmp_path / 'run' / name)
+    mean_over_ranks, n_steps = T._mean_over_ranks, []
+
+    def killed_at_step_7(*args, **kwargs):
+        n_steps.append(1)
+        if len(n_steps) == ITERATIONS_PER_EPOCH + 3:
+            raise _Killed()
+        return mean_over_ranks(*args, **kwargs)
+    monkeypatch.setattr(T, '_mean_over_ranks', killed_at_step_7)
+    with pytest.raises(_Killed):
+        run_train(state=every_2)
+    monkeypatch.setattr(T, '_mean_over_ranks', mean_over_ranks)
+    assert (tmp_path / 'run' / 'terra-ep1_1.pth.tar').exists()
+    latest = torch.load(tmp_path / 'run' / 'terra-latest.pth.tar',
+                        weights_only=False)
+    # '-latest' holds the end of epoch 0, not the mid-epoch state
+    assert latest['epoch'] == 0 and 'iter_number' not in latest
+
+    # The resume (read_checkpoint: null reads '-latest') runs epoch 1 once,
+    # as the uninterrupted run did
+    result = run_train(state={**every_2, 'load_checkpoint': True})
     assert len(result['logged']) == ITERATIONS_PER_EPOCH
     assert _same_training_state(_final_state(tmp_path), uninterrupted)
 

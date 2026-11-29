@@ -229,9 +229,14 @@ state:
   # 23.04M training cells, i.e. 4 mid-epoch + 1 end-of-epoch checkpoints
   # per epoch with 96M training cells (5000 gave 23 per epoch,
   # 115 files of about 0.6 GB per run). Rescale it with the batch size or GPU
-  # count. A run resumed from a mid-epoch checkpoint restarts that epoch
-  # (utils/helper.py load_checkpoint), so this does not change what a
-  # resume repeats.
+  # count. The mid-epoch files (-ep<epoch>_<k>) are snapshots, e.g. for
+  # evaluation, and do not shorten a resume: a resume (load_checkpoint:
+  # True, read_checkpoint: null) loads '-latest', the state at the end of
+  # the last finished epoch, and reruns the interrupted epoch from its start
+  # like the uninterrupted run (before the first epoch ends there is no
+  # '-latest': start afresh). A resume from a mid-epoch file restarts its
+  # epoch at iteration 0 (utils/helper.py load_checkpoint) and trains the
+  # epoch's first iterations twice.
   checkpoint_freq_iter: 26667
   write_tag: terra
   folder_path: null # new timestamped run folder; to resume, set it to that folder (absolute) and load_checkpoint: True
