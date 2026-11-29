@@ -173,3 +173,20 @@ def test_gene_mapping_under_its_earlier_name_is_uploaded(tmp_path, api):
     # Every name of the gene mapping that inference reads is a bundle file
     from terra.inference.embed import BUNDLE_GENE_MAPPING_FILE_NAMES
     assert set(BUNDLE_GENE_MAPPING_FILE_NAMES) <= set(hub.BUNDLE_FILES)
+
+
+def test_folder_that_is_not_a_bundle_is_refused_when_pruning(tmp_path, api):
+    # e.g. the pretraining run folder: the upload deleted the published model
+    run = tmp_path / 'run'
+    run.mkdir()
+    for name in ['params.yaml', 'jepa-latest.pth.tar', 'token_dictionary.pkl']:
+        (run / name).write_text('x')
+    fake = api(files=['.gitattributes', 'README.md', *BUNDLE])
+    with pytest.raises(FileNotFoundError,
+                       match='no model_checkpoint.pt, model_config.yaml'):
+        hub.push_model_to_hub(run, 'org/TERRA-test')
+    assert fake.calls == []
+    # Without pruning, it uploads the bundle files it has
+    hub.push_model_to_hub(run, 'org/TERRA-test', prune_stale=False)
+    assert fake.calls[1] == ('upload_folder', ['token_dictionary.pkl'])
+    assert fake.files == {'.gitattributes', 'README.md', *BUNDLE}

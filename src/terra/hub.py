@@ -70,6 +70,11 @@ BUNDLE_FILES = (
     "README.md",
 )
 
+# Bundle files that every inference entry point reads. With pruning, a folder
+# without them is refused: uploading it would delete the published model.
+REQUIRED_BUNDLE_FILES = ("model_checkpoint.pt", "model_config.yaml",
+                         "token_dictionary.pkl")
+
 DEFAULT_LICENSE = "cc-by-nc-4.0"
 
 
@@ -179,7 +184,10 @@ def push_model_to_hub(model_folder: str | Path,
     bundle files (e.g. a pre-rename ``ensembl_dic.pkl``) and optional files of
     an earlier model (e.g. its ``norm_factors.csv``) don't linger. Nothing else
     in the repo is deleted (e.g. other files, files in subfolders,
-    ``.gitattributes``); ``README.md`` is replaced by the model card.
+    ``.gitattributes``); ``README.md`` is replaced by the model card. As it
+    would delete the published model, a folder without ``model_checkpoint.pt``,
+    ``model_config.yaml`` or ``token_dictionary.pkl`` is refused, before
+    anything is uploaded, unless ``prune_stale`` is off.
 
     Returns
     -------
@@ -190,6 +198,14 @@ def push_model_to_hub(model_folder: str | Path,
     model_folder = Path(model_folder)
     if not model_folder.is_dir():
         raise NotADirectoryError(f"{model_folder} is not a directory.")
+    missing = [f for f in REQUIRED_BUNDLE_FILES
+               if not (model_folder / f).is_file()]
+    if prune_stale and missing:
+        raise FileNotFoundError(
+            f"{model_folder} is not a TERRA model bundle (no "
+            f"{', '.join(missing)}): uploading it would delete these files "
+            f"from {repo_id}. Pass prune_stale=False (--no-prune) to upload "
+            "only the bundle files it has.")
 
     api = hub.HfApi(token=token)
     if tag:

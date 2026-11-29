@@ -400,11 +400,13 @@ and this project adheres to [Semantic Versioning][].
     and no longer lets a `README.md` in the bundle folder overwrite the model
     card.
 -   `push_model_to_hub` (`terra-hub upload`) deletes from the Hub repo only
-    the bundle files that the uploaded folder lacks, and names them in a
-    warning; it deleted every `.pt`, `.pkl`, `.yaml` or `.csv` file that it
-    did not upload, also in subfolders of the repo. It also uploads the gene
-    mapping of bundles that store it as `ensembl_dic.pkl` (as the Hugging Face
-    `v1.0` revisions do); such an upload left the repo without one.
+    the bundle files that the uploaded folder lacks, names them in a warning,
+    and refuses to do so for a folder without the model's weights, config or
+    token dictionary; it deleted every `.pt`, `.pkl`, `.yaml` or `.csv` file
+    that it did not upload, also in subfolders of the repo. It also uploads
+    the gene mapping of bundles that store it as `ensembl_dic.pkl` (as the
+    Hugging Face `v1.0` revisions do); such an upload left the repo without
+    one.
 -   The attention backend presets are documented and logged as PyTorch
     applies them (in its priority order, not the listed order), and TERRA
     imports on PyTorch < 2.3, where the backend cannot be selected.
