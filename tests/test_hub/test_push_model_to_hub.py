@@ -1,7 +1,9 @@
 """push_model_to_hub with a recording stand-in for huggingface_hub.HfApi (no
 network): the model card is never overwritten by a README.md of the bundle
-folder, and an existing tag is neither moved nor silently kept."""
+folder, an existing tag is neither moved nor silently kept, and an upload
+deletes only the bundle files that the folder lacks."""
 import fnmatch
+import logging
 import types
 
 import pytest
@@ -13,11 +15,13 @@ BUNDLE = ['model_checkpoint.pt', 'model_config.yaml', 'token_dictionary.pkl',
 
 
 class FakeApi:
-    """Records the calls; the repo has the given tags."""
+    """Records the calls; the repo has the given tags and files."""
 
-    def __init__(self, tags=None, exists=True):
+    def __init__(self, tags=None, exists=True, files=()):
         self.tags = dict(tags or {})
         self.exists = exists
+        self.files = set(files)
+        self.deleted = []
         self.calls = []
 
     def list_repo_refs(self, repo_id, repo_type=None):
@@ -32,16 +36,30 @@ class FakeApi:
     def create_repo(self, repo_id, **kwargs):
         self.calls.append(('create_repo', repo_id))
 
-    def upload_folder(self, folder_path, allow_patterns, **kwargs):
+    def list_repo_files(self, repo_id, repo_type=None):
+        return sorted(self.files)
+
+    def upload_folder(self, folder_path, allow_patterns, delete_patterns=None,
+                      **kwargs):
         import os
         files = sorted(f for f in os.listdir(folder_path)
                        if any(fnmatch.fnmatch(f, p) for p in allow_patterns))
         self.calls.append(('upload_folder', files))
+        if delete_patterns is not None:
+            # As huggingface_hub: the files of the repo (at any depth) that
+            # match a pattern, except .gitattributes and the uploaded files
+            from huggingface_hub.utils import filter_repo_objects
+            self.deleted = sorted(
+                f for f in filter_repo_objects(sorted(self.files),
+                                               allow_patterns=delete_patterns)
+                if f != '.gitattributes' and f not in files)
+        self.files = (self.files - set(self.deleted)) | set(files)
         return types.SimpleNamespace(oid='folder-commit')
 
     def upload_file(self, path_or_fileobj, path_in_repo, **kwargs):
         self.calls.append(('upload_file', path_in_repo,
                            path_or_fileobj.decode()))
+        self.files.add(path_in_repo)
         return types.SimpleNamespace(oid='card-commit')
 
     def create_tag(self, repo_id, tag, repo_type=None, revision=None,
@@ -63,8 +81,8 @@ def bundle(tmp_path):
 def api(monkeypatch):
     holder = {}
 
-    def make(tags=None, exists=True):
-        holder['api'] = FakeApi(tags, exists)
+    def make(tags=None, exists=True, files=()):
+        holder['api'] = FakeApi(tags, exists, files)
         monkeypatch.setattr(
             hub, '_require_hub',
             lambda: types.SimpleNamespace(HfApi=lambda token=None: holder['api']))
@@ -111,3 +129,47 @@ def test_cli_model_card(bundle, api, tmp_path):
     hub.main(['upload', '--folder', str(bundle), '--repo-id', 'org/TERRA-test',
               '--model-card', str(card)])
     assert fake.calls[-1] == ('upload_file', 'README.md', '# From file')
+
+
+def test_only_bundle_files_that_the_folder_lacks_are_deleted(bundle, api,
+                                                             caplog):
+    # Bundle files the folder lacks: a pre-rename gene mapping and optional
+    # files of an earlier model (inference would read its norm factors)
+    stale = ['ensembl_dic.pkl', 'norm_factors.csv', 'pf_targets.csv']
+    # Deleted too before: hand-added files with a bundle file's extension (one
+    # of them also in the folder) and files in subfolders
+    kept = ['.gitattributes', 'notes.txt', 'benchmark_scores.csv',
+            'params.yaml', 'optimizer_state.pt',
+            'finetuned/model_checkpoint.pt', 'finetuned/model_config.yaml',
+            'examples/obs.csv']
+    fake = api(files=['README.md', *BUNDLE, *stale, *kept])
+    with caplog.at_level(logging.WARNING, logger='terra.hub'):
+        hub.push_model_to_hub(bundle, 'org/TERRA-test')
+    assert fake.deleted == stale
+    assert fake.files == {'README.md', *BUNDLE, *kept}
+    assert 'ensembl_dic.pkl, norm_factors.csv, pf_targets.csv' in caplog.text
+    # Nothing is deleted with --no-prune
+    fake = api(files=['README.md', *BUNDLE, *stale, *kept])
+    hub.main(['upload', '--folder', str(bundle), '--repo-id', 'org/TERRA-test',
+              '--no-prune'])
+    assert fake.deleted == []
+    assert fake.files == {'README.md', *BUNDLE, *stale, *kept}
+
+
+def test_gene_mapping_under_its_earlier_name_is_uploaded(tmp_path, api):
+    # Layout of the bundles published before June 2026 (Hugging Face 'v1.0'),
+    # uploaded to a repo with the current layout: the upload left out the
+    # folder's gene mapping and deleted the repo's
+    legacy = tmp_path / 'legacy'
+    legacy.mkdir()
+    files = ['model_checkpoint.pt', 'model_config.yaml', 'token_dictionary.pkl',
+             'ensembl_dic.pkl']
+    for name in files:
+        (legacy / name).write_text('x')
+    fake = api(files=['.gitattributes', 'README.md', *BUNDLE])
+    hub.push_model_to_hub(legacy, 'org/TERRA-test')
+    assert fake.calls[1] == ('upload_folder', sorted(files))
+    assert fake.files == {'.gitattributes', 'README.md', *files}
+    # Every name of the gene mapping that inference reads is a bundle file
+    from terra.inference.embed import BUNDLE_GENE_MAPPING_FILE_NAMES
+    assert set(BUNDLE_GENE_MAPPING_FILE_NAMES) <= set(hub.BUNDLE_FILES)

@@ -48,23 +48,27 @@ logger = logging.getLogger(__name__)
 
 # Files that make up a self-contained TERRA inference bundle. Optional files
 # that are absent for a given model are simply skipped on upload.
+#
+# These are also the only files an upload deletes from the Hub repo (pruning):
+# those, except ``README.md``, that the uploaded folder does not have, so that
+# a renamed/removed bundle file (e.g. a pre-rename ``ensembl_dic.pkl``) or an
+# optional file of an earlier model (e.g. its ``norm_factors.csv``, which
+# inference would read) does not linger. Keep the earlier name of a renamed
+# bundle file here, so that it is pruned too.
 BUNDLE_FILES = (
     "model_checkpoint.pt",
     "model_config.yaml",
     "token_dictionary.pkl",
     "ensembl_dictionary.pkl",
+    # Name of the gene mapping in bundles published before June 2026 (e.g. the
+    # Hugging Face 'v1.0' revisions), which inference also reads
+    # (terra.inference.embed.BUNDLE_GENE_MAPPING_FILE_NAMES)
+    "ensembl_dic.pkl",
     "gene_count_dictionary.pkl",
     "norm_factors.csv",
     "pf_targets.csv",
     "README.md",
 )
-
-# Remote files matching these globs are pruned on upload when absent from the
-# local bundle folder, so renamed/removed data files (e.g. a pre-rename
-# ``ensembl_dic.pkl``) don't linger on the Hub. ``README.md`` and
-# ``.gitattributes`` are deliberately not matched -- they must never be pruned
-# (deleting ``.gitattributes`` would drop the repo's LFS tracking rules).
-STALE_DELETE_PATTERNS = ("*.pt", "*.pth", "*.pkl", "*.yaml", "*.yml", "*.csv")
 
 DEFAULT_LICENSE = "cc-by-nc-4.0"
 
@@ -169,11 +173,13 @@ def push_model_to_hub(model_folder: str | Path,
     upload is refused before anything is uploaded, so pick a new tag (e.g.
     ``v1.0.1``) for a new revision of the bundle.
 
-    When ``prune_stale`` is set (default), bundle-type files
-    (``.pt/.pth/.pkl/.yaml/.yml/.csv``) that exist on the Hub but are absent from
-    ``model_folder`` are deleted in the same commit -- so renamed/removed files
-    (e.g. a pre-rename ``ensembl_dic.pkl``) don't linger. ``README.md`` and
-    ``.gitattributes`` are never pruned.
+    When ``prune_stale`` is set (default), the bundle files (``BUNDLE_FILES``)
+    at the root of the Hub repo that ``model_folder`` does not have are deleted
+    in the same commit, with a warning that names them -- so renamed/removed
+    bundle files (e.g. a pre-rename ``ensembl_dic.pkl``) and optional files of
+    an earlier model (e.g. its ``norm_factors.csv``) don't linger. Nothing else
+    in the repo is deleted (e.g. other files, files in subfolders,
+    ``.gitattributes``); ``README.md`` is replaced by the model card.
 
     Returns
     -------
@@ -204,12 +210,21 @@ def push_model_to_hub(model_folder: str | Path,
             f"{model_folder / 'README.md'} is not uploaded: the model card is "
             + ("the given model_card." if model_card is not None
                else "generated (pass the file's text as model_card to use it)."))
+    stale = _stale_bundle_files(api, repo_id, model_folder) if prune_stale else []
+    if stale:
+        logger.warning(
+            f"Deleting from {repo_id} the bundle files that {model_folder} "
+            f"does not have: {', '.join(stale)} (prune_stale=False / "
+            "--no-prune keeps them).")
     api.upload_folder(
         repo_id=repo_id,
         repo_type="model",
         folder_path=str(model_folder),
         allow_patterns=[f for f in BUNDLE_FILES if f != "README.md"],
-        delete_patterns=list(STALE_DELETE_PATTERNS) if prune_stale else None,
+        # Exact file names (they have no wildcards): huggingface_hub matches
+        # delete_patterns against every file in the repo, and its '*' also
+        # matches '/', so a pattern like '*.pt' deletes files in subfolders too
+        delete_patterns=stale or None,
         commit_message=commit_message or f"Upload TERRA bundle ({repo_id})",
     )
 
@@ -250,6 +265,18 @@ def _tag_commit(api, repo_id: str, tag: str) -> str | None:
         if ref.name == tag:
             return ref.target_commit
     return None
+
+
+def _stale_bundle_files(api, repo_id: str, model_folder: Path) -> list[str]:
+    """Bundle files of a Hub model repo that an upload of `model_folder` deletes.
+
+    The files of `BUNDLE_FILES` (``README.md`` aside) at the root of the repo
+    that the folder does not have.
+    """
+    remote = set(api.list_repo_files(repo_id, repo_type="model"))
+    return [name for name in BUNDLE_FILES
+            if name != "README.md" and name in remote
+            and not (model_folder / name).is_file()]
 
 
 def download_pretrained(repo_id: str,
@@ -311,8 +338,9 @@ def main(argv: list[str] | None = None) -> None:
     up.add_argument("--public", action="store_true",
                     help="Make the repo public (default: private).")
     up.add_argument("--no-prune", action="store_true",
-                    help="Keep stale Hub files instead of deleting bundle-type "
-                         "files absent from the local folder (default: prune).")
+                    help="Keep the bundle files on the Hub that the local "
+                         "folder does not have (default: delete them; nothing "
+                         "else in the repo is deleted).")
     up.add_argument("--token", default=None,
                     help="Hugging Face write token (else cached login / HF_TOKEN env).")
 
