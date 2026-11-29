@@ -128,7 +128,8 @@ def test_non_integer_lengths_are_sorted_in_python():
         _CellDataset(np.ones(20, dtype=bool)), batch_size=4, num_replicas=1,
         rank=0, seed=2)
     assert s._integer_lengths() is None
-    with pytest.raises(NotImplementedError):
+    # RuntimeError in torch 2.11, NotImplementedError (a subclass) in 2.15
+    with pytest.raises(RuntimeError):
         list(s)
 
 
