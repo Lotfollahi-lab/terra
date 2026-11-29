@@ -995,6 +995,7 @@ def test_layout_pass_reads_its_record_batches_ahead(chunked, monkeypatch):
         return [b for c in cols for i in chunk_ids
                 for b in table.column(c).chunk(i).buffers()
                 if b is not None and b.size]
+    monkeypatch.delenv('TERRA_PREFETCH_THREADS', raising=False)
     calls = _recorded_reads(monkeypatch)
     layout_n_nonzero_tokens(ds, group_rows=4, threads=4, **layout)
     assert _covered(calls, buffers(range(14)))
@@ -1024,6 +1025,7 @@ def test_layout_pass_reads_its_record_batches_ahead(chunked, monkeypatch):
     assert not _covered(calls, buffers([5]))
     # the few-rows path reads the record batches of its rows
     monkeypatch.undo()
+    monkeypatch.delenv('TERRA_PREFETCH_THREADS', raising=False)
     calls = _recorded_reads(monkeypatch)
     check_n_nonzero_tokens(full[[33, 2, 35]], sel, **layout)
     assert _covered(calls, buffers([11, 0]))

@@ -153,6 +153,7 @@ def test_identity_rows_are_read_ahead(tmp_path, monkeypatch):
     def read(scratch, address, size):
         calls.append((address, size))
         real(scratch, address, size)
+    monkeypatch.delenv('TERRA_PREFETCH_THREADS', raising=False)
     monkeypatch.setattr(P, '_read_range', read)
     _dataset().save_to_disk(tmp_path / 'ds', num_shards=3)
     ds = load_from_disk(str(tmp_path / 'ds'))
