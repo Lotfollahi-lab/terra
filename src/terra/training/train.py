@@ -65,6 +65,7 @@ from terra.tokenizers.gene_panels import (
     REGISTRY_FILE_NAME, GenePanelRegistry, file_sha256,
     gene_panel_label_readers, legacy_gene_panel_warning)
 from terra.tokenizers.params import reconcile_tokenizer_params
+from terra.tokenizers.training_genes import write_run_training_genes
 from terra.utils.distributed import init_distributed
 from terra.utils.schedulers import (ema_momentum_schedule,
                                     schedule_values_at_step)
@@ -1242,6 +1243,17 @@ def train(args: dict,
     # dataset and record them in it: inference tokenizes new data with the
     # saved config's settings
     reconcile_tokenizer_params(args['data'])
+
+    # The training-gene list (vocabulary genes expressed in the training
+    # cells, from the train-only norm factors, or data.training_genes_file_
+    # path): rank 0 writes it into the run folder as training_genes.json,
+    # params.yaml records it, and inference leaves the other genes out by
+    # default. Without a list training continues (a warning says why) and
+    # inference uses all genes. Every rank checks a list the run folder
+    # already holds (a resumed run never changes its list).
+    args['data']['training_genes'] = write_run_training_genes(
+        args['data'], token_dict, train_dataset, save_folder_path,
+        write=(rank == 0))
 
     # Store config file with model
     if rank==0:

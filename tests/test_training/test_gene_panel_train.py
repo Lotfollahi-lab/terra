@@ -46,6 +46,9 @@ DATA_KEYS_WITHOUT_REGISTRY = {
     'eliminate_stored_zeros', 'pad_empty_neighbors', 'test_batch_ids'}
 NEW_KEYS = {'gene_panel_registry_path', 'gene_panel_registry_sha256',
             'gene_panel_training_panel_ids'}
+# The training-gene list record train() writes for every run (here
+# 'unavailable': the norm factors have no record)
+TRAINING_GENES_KEY = 'training_genes'
 
 
 def _args(panel_corpus, folder, data=None, **overrides):
@@ -208,7 +211,8 @@ def test_without_registry_training_is_unchanged(run_train, panel_corpus):
     with pytest.warns(LegacyGenePanelWarning, match='legacy size rule'):
         result = run_train()
     data = result['params']['data']
-    assert set(data) == DATA_KEYS_WITHOUT_REGISTRY
+    assert set(data) == DATA_KEYS_WITHOUT_REGISTRY | {TRAINING_GENES_KEY}
+    assert data[TRAINING_GENES_KEY]['status'] == 'unavailable'
     assert not (NEW_KEYS & set(data))
     assert not (result['folder'] / 'gene_panel_registry.json').exists()
     # the stored legacy values are fed (8_b0 and 7_b1 are held out)
