@@ -206,3 +206,20 @@ def test_gene_panel_registry_is_part_of_the_bundle(bundle, api):
     assert fake.calls[-2][1] == sorted(BUNDLE)
     assert fake.deleted == ['gene_panel_registry.json']
     assert 'gene_panel_registry.json' not in fake.files
+
+
+def test_training_gene_list_is_part_of_the_bundle(bundle, api):
+    # A model trained with a training-gene list: the list is uploaded
+    fake = api(files=['README.md', 'notes.json', *BUNDLE])
+    (bundle / 'training_genes.json').write_text('{}')
+    hub.push_model_to_hub(bundle, 'org/TERRA-test')
+    assert fake.calls[1][1] == sorted(BUNDLE + ['training_genes.json'])
+    assert fake.deleted == []
+    # A list left on the Hub by an earlier upload is deleted when the bundle
+    # has none (inference would restrict this model's genes with it); other
+    # JSON files of the repo are kept
+    (bundle / 'training_genes.json').unlink()
+    hub.push_model_to_hub(bundle, 'org/TERRA-test')
+    assert fake.calls[-2][1] == sorted(BUNDLE)
+    assert fake.deleted == ['training_genes.json']
+    assert fake.files == {'README.md', 'notes.json', *BUNDLE}

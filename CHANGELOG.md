@@ -12,6 +12,17 @@ and this project adheres to [Semantic Versioning][].
 
 ### Added
 
+-   Training-gene lists (`terra.tokenizers.training_genes`): `train()` writes
+    the genes expressed in the training cells (from the train-only norm
+    factors and their record) into the run folder as `training_genes.json`
+    and records it in `params.yaml`. Inference leaves genes outside a model's
+    list out by default, with a warning that names them: new data at
+    tokenization, tokenized data (e.g. held-out corpus batches) by removing
+    them from each stored segment and refilling it from the stored genes.
+    The applied list and the left-out genes are recorded with the outputs
+    (`adata.uns['terra_training_genes']`, side files). Models without a list,
+    such as TERRA-96M and TERRA-112M, are run as before unless a list file is
+    passed (`training_genes=`).
 -   Gene panel registry (`terra.tokenizers.gene_panels`, opt-in with
     `data.gene_panel_registry_path`): the gene_panel metatoken is keyed by the
     panel of a dataset (its tokenizable genes, near-identical panels merged)

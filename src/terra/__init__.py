@@ -31,8 +31,10 @@ from .inference import (embed_dataset,
                         get_spatial_score,
                         harmonize_adata,
                         harmonize_tokenize_embed_pipeline,
+                        excluded_training_genes,
                         infer,
                         perturb_dataset,
+                        read_training_genes,
                         tokenize_adata)
 
 # Top-level public API. The training application layer is available as the
@@ -47,6 +49,8 @@ __all__ = [
     "get_gene_embed",
     "get_average_gene_embed",
     "infer",
+    "excluded_training_genes",
+    "read_training_genes",
     "perturb_dataset",
     "get_emd_distance",
     "get_spatial_score",

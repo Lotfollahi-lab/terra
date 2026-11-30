@@ -202,6 +202,39 @@ panels whose gene sets overlap almost completely (Jaccard index of at least
 - Models trained without a registry, such as TERRA-96M and TERRA-112M, are run
   as before.
 
+### Training genes
+
+A gene that never occurs in the training data has an untrained token
+embedding. `train()` therefore writes the run's *training-gene list*
+(`training_genes.json`): the vocabulary genes with a count above 0 in at least
+one training cell, taken from column `n_nonzero_cells` of the train-only norm
+factors (`data.norm_factor_file_path`, written with a `.json` record by
+terra-reproducibility's `compute_cohort_norm_factors.py`), or the list in
+`data.training_genes_file_path`. `params.yaml` records it under
+`data.training_genes`; when no list can be derived (e.g. norm factors without
+a record), training continues with a warning and the record says why.
+
+At inference the list comes from the model folder (`training_genes='auto'`,
+the default of `tokenize_adata`, `embed_dataset`, the gene embedding
+functions, `infer` and `harmonize_tokenize_embed_pipeline`). Genes outside it
+are left out, with a warning such as "20 of 5,001 genes in this dataset were
+not present in the model's training data and are excluded":
+
+- new data: at tokenization, after normalization, as genes outside the
+  vocabulary, so the ranking and the genes of each segment come from the
+  training genes;
+- tokenized data (e.g. held-out corpus batches): each stored segment loses the
+  genes and is refilled from its stored genes. For the corpus settings this
+  equals tokenizing with the training genes only, except where a stored
+  segment was full and kept fewer genes than the model reads (counted in the
+  record as short segments).
+
+`adata.uns['terra_training_genes']` records the list and the left-out genes;
+the pipeline also writes them next to the harmonized data and into the saved
+dataset folder. Models without a list, such as TERRA-96M and TERRA-112M, are
+run with all genes unless a list file is passed (`training_genes=<path>`);
+`training_genes=None` turns a model's list off.
+
 ## In-silico perturbation
 
 `perturb_dataset` edits the gene tokens of a tokenized `dataset`; re-embedding the

@@ -139,3 +139,23 @@ registry of its stored values (`dataset_gene_panel_registry`).
     dataset_gene_panel_registry
     GenePanelLookup
 ```
+
+Training-gene lists restrict inference to the genes of a model's training
+data (see the user guide); `train()` writes the list into the run folder, and
+the inference entry points read it from the model folder
+(`training_genes='auto'`).
+
+```{eval-rst}
+.. currentmodule:: terra.tokenizers.training_genes
+
+.. autosummary::
+    :toctree: generated
+
+    TrainingGenes
+    read_training_genes
+    write_training_genes
+    derive_training_genes
+    resolve_training_genes
+    excluded_training_genes
+    GeneExclusionReport
+```

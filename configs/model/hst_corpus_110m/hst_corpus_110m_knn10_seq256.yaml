@@ -88,6 +88,9 @@
 # - norm_factor_file_path: the file the corpus was tokenized with (tie-break
 #   key tie_break_mean); its sha256 must equal the record's, and train()
 #   copies it into the run folder. No pf_targets_file_path (shifted_log).
+#   train() also derives the run's training-gene list from its
+#   n_nonzero_cells column and its .json record (training_genes.json in
+#   the run folder; inference leaves other genes out by default).
 # - precomputed_split: written by split_dataset.py with
 #   --tokenizer_folder_path $TERRA_DATA_DIR/tokenizer (its default is
 #   /nfs/team361/sb75/DATASETS/tokenizer); it records the held-out ids it

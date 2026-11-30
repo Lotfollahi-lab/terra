@@ -16,3 +16,5 @@ from .summarize_distance import (
     summarize_w2_by_label)
 from .token_distance import infer_token_distance
 from .tokenize import tokenize_adata
+from terra.tokenizers.training_genes import (excluded_training_genes,
+                                             read_training_genes)
