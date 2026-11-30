@@ -354,30 +354,49 @@ def _batch_id_masks(ds: datasets.Dataset, id_sets: list,
     ahead (terra.datasets.prefetch): no Python string per row (minutes of
     CPU and gigabytes of memory for the 112.6M cell ids of the corpus).
     None (the caller computes the masks with numpy, as before) for a dataset
-    with an indices mapping or missing cell ids, ids that are not strings,
-    and ids longer than every batch id of the dataset (numpy cuts the ids to
-    the length of the batch ids' string dtype, so that such an id may match
-    a shorter batch id there).
+    with an indices mapping, cell ids that are missing or not Arrow strings
+    (e.g. integers), ids that are not strings, NUL characters in an id or
+    in the batch id of a cell (numpy strings drop them at the end of each
+    part), and ids longer than every batch id of the dataset (numpy cuts the
+    ids to the length of the batch ids' string dtype, so that such an id may
+    match a shorter batch id there).
     """
     import pyarrow as pa
 
     if ds._indices is not None or any(
-            not isinstance(i, str) for ids in id_sets for i in ids):
+            not isinstance(i, str) or '\x00' in i
+            for ids in id_sets for i in ids):
         return None
     table = ds.data
     table = getattr(table, 'table', table)
+    if 'cell_id' not in table.column_names:
+        return None
+    cell_type = table.schema.field('cell_id').type
+    if not (pa.types.is_string(cell_type)
+            or pa.types.is_large_string(cell_type)):
+        return None
     masks = [np.zeros(len(ds), dtype=bool) for _ in id_sets]
-    longest, nulls = [0], [0]
+    longest, left_to_numpy = [0], [False]
+    # The strings joined to a batch id, of the type of the cell ids
+    empty, underscore = pa.scalar('', cell_type), pa.scalar('_', cell_type)
 
     def match(start, part):
+        if left_to_numpy[0]:
+            return
         cells = part.column('cell_id').combine_chunks()
-        nulls[0] += cells.null_count
+        if cells.null_count:
+            left_to_numpy[0] = True
+            return
         # '<part0>_<part1>' of '<part0>_<part1>_...', '<cell id>_' of a cell
         # id without '_' (as np.char.partition gives them)
         head = pc.extract_regex(
             cells, r'^(?P<head>[^_]*(?:_[^_]*)?)').field('head')
+        if pc.any(pc.match_substring(head, '\x00')).as_py():
+            left_to_numpy[0] = True
+            return
         batch = pc.if_else(pc.match_substring(head, '_'), head,
-                           pc.binary_join_element_wise(head, '', '_'))
+                           pc.binary_join_element_wise(head, empty,
+                                                       underscore))
         if len(batch):
             longest[0] = max(longest[0],
                              int(pc.max(pc.utf8_length(batch)).as_py() or 0))
@@ -391,7 +410,7 @@ def _batch_id_masks(ds: datasets.Dataset, id_sets: list,
 
     read_groups('batch ids of the cell ids', table, ['cell_id'], group_rows,
                 None, dataset_threads(ds), match)
-    if nulls[0]:
+    if left_to_numpy[0]:
         return None
     long_ids = sorted(i for ids in id_sets for i in ids if len(i) > longest[0])
     if len(ds) and long_ids:

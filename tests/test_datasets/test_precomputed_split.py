@@ -475,8 +475,83 @@ def test_batch_id_masks_left_to_numpy(caplog):
     assert _batch_id_masks(ds.select([3, 1]), [{'1_batch1'}, set()]) is None
     assert _batch_id_masks(_dataset(CELL_IDS[:3] + [None]),
                            [{'1_batch0'}, set()]) is None
+    import pyarrow as pa
     assert [m.tolist() for m in _batch_id_masks(
-        _dataset([]), [{'1_batch0'}, set()])] == [[], []]
+        _typed_dataset(pa.array([], pa.string())),
+        [{'1_batch0'}, set()])] == [[], []]
+    # (no cell id to infer a type from: a column of the null type)
+    assert _batch_id_masks(_dataset([]), [{'1_batch0'}, set()]) is None
+
+
+def _typed_dataset(column):
+    import pyarrow as pa
+    return Dataset(pa.table({
+        'cell_id': column,
+        'tokens': [[i + 2, i + 3] for i in range(len(column))]}))
+
+
+@pytest.mark.parametrize('cell_type', ['large_string', 'int64'])
+def test_test_and_validation_batches_of_other_cell_id_types(tmp_path,
+                                                            cell_type):
+    # Large strings are matched on Arrow too; other cell ids (e.g. integers,
+    # which a tokenizer writes for an integer obs cell_id) are left to numpy,
+    # which makes them strings, as before
+    import numpy as np
+    import pyarrow as pa
+    from datasets import load_from_disk
+
+    from terra.datasets.utils import _batch_id_masks
+    if cell_type == 'int64':
+        column = pa.array(range(100, 100 + len(BATCH_CELL_IDS)), pa.int64())
+        test_ids, val_ids = ['100_', '103_'], ['111_']
+    else:
+        column = pa.array(BATCH_CELL_IDS, pa.large_string())
+        test_ids, val_ids = ['1_batch1', 'x-1_batch1'], ['2_batch0', '1_']
+    _typed_dataset(column).save_to_disk(tmp_path / 'ds', num_shards=3)
+    loaded = load_from_disk(str(tmp_path / 'ds'))
+    assert loaded.data.table.schema.field('cell_id').type == column.type
+    test, val = _numpy_batch_masks(loaded, [set(test_ids), set(val_ids)])
+    assert test.any() and val.any()
+    got = _batch_id_masks(loaded, [set(test_ids), set(val_ids)])
+    if cell_type == 'large_string':
+        assert [m.tolist() for m in got] == [test.tolist(), val.tolist()]
+    else:
+        assert got is None
+    args = _args(tmp_path / 'ds', test_batch_ids=test_ids,
+                 val_batch_ids=val_ids)
+    for train_mode in (False, True):
+        splits = prepare_dataset(args, train_mode=train_mode)
+        assert [s.with_format(None)['tokens'] for s in splits] == [
+            [[i + 2, i + 3] for i in np.flatnonzero(mask)]
+            for mask in (~(test | val), val, test)]
+
+
+def test_batch_ids_with_nul_characters_are_left_to_numpy(tmp_path):
+    # numpy strings drop NUL characters at the end of each part of a cell id
+    # and of a configured id: such ids are matched with numpy, as before
+    import numpy as np
+    import pyarrow as pa
+
+    from terra.datasets.utils import _batch_id_masks
+    cell_ids = ['a_b_1', 'a_b\x00', 'a\x00_b_2', 'c_d_3']
+    _dataset(cell_ids).save_to_disk(tmp_path / 'ds')
+    for test_ids in (['a_b'], ['a\x00_b'], ['a_b\x00']):
+        assert _batch_id_masks(_dataset(cell_ids), [set(test_ids), set()]) \
+            is None
+        test, _ = _numpy_batch_masks(_dataset(cell_ids),
+                                     [set(test_ids), set()])
+        splits = prepare_dataset(_args(tmp_path / 'ds',
+                                       test_batch_ids=test_ids))
+        assert splits[2].with_format(None)['cell_id'] == [
+            c for c, m in zip(cell_ids, test) if m]
+    # after the batch id they change nothing: matched on Arrow
+    for column in (pa.array(['a_b_1\x00', 'a_b_\x00x', 'c_d_3', 'a_b']),
+                   pa.array(['a_b_1\x00', 'c_d_3'], pa.large_string())):
+        ds = _typed_dataset(column)
+        got = _batch_id_masks(ds, [{'a_b'}, {'c_d'}])
+        assert [m.tolist() for m in got] == [
+            m.tolist() for m in _numpy_batch_masks(ds, [{'a_b'}, {'c_d'}])]
+        assert np.any(got[0])
 
 
 def test_prepare_dataset_test_and_validation_batches(tmp_path, monkeypatch):
