@@ -161,12 +161,14 @@ def _row_arrays(indices):
     epoch) as int64 arrays, which hold the same rows. While a list of the
     96M row numbers of a training split is alive, every full garbage
     collection walks its items (seconds each). Lists of other values are
-    returned as they are.
+    returned as they are, also lists with booleans (e.g. a mask saved
+    instead of row numbers), which would become the rows 0 and 1: they are
+    left to `Dataset.select`, as before (which refuses them).
     """
     import array
 
     def to_array(rows):
-        if not isinstance(rows, list):
+        if not isinstance(rows, list) or bool in map(type, rows):
             return rows
         try:
             return np.frombuffer(array.array('q', rows), dtype=np.int64)
@@ -246,7 +248,8 @@ def _select_rows(ds: datasets.Dataset, indices) -> datasets.Dataset:
     indices mapping is made from the array as `select` makes it from the
     list. Contiguous (a slice of the table), empty and out-of-range
     selections go through `Dataset.select` with that fingerprint, and other
-    kinds of indices (ranges, iterators, Arrow arrays) through
+    kinds of indices (ranges, iterators, Arrow arrays, lists with booleans,
+    which `array.array` would make the rows 0 and 1) through
     `Dataset.select` as they are.
     """
     import array
@@ -254,6 +257,8 @@ def _select_rows(ds: datasets.Dataset, indices) -> datasets.Dataset:
     if isinstance(indices, np.ndarray):
         rows = indices
     elif isinstance(indices, list):
+        if bool in map(type, indices):  # as before (select refuses them)
+            return ds.select(indices)
         try:
             rows = np.frombuffer(array.array('q', indices), dtype=np.int64)
         except (TypeError, OverflowError):  # not integers: select raises

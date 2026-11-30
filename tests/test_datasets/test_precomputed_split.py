@@ -378,6 +378,36 @@ def test_split_of_int64_arrays(tmp_path):
         prepare_dataset(args, train_mode=True)
 
 
+@pytest.mark.parametrize('legacy', [False, True])
+def test_split_of_booleans_raises_as_before(tmp_path, legacy):
+    # A boolean mask saved instead of row numbers: as an int64 array, its
+    # booleans would select the rows 0 and 1, over and over; it is left to
+    # select, which refuses it as before
+    from terra.datasets.utils import _select_rows
+    ds = _dataset()
+    ds.save_to_disk(tmp_path / 'ds')
+    mask = [i % 3 == 0 for i in range(len(ds))]
+    for name, rows, key in (
+            ('mask', mask, 'precomputed_split'),
+            ('mixed', [5, True, 7], 'precomputed_split'),
+            ('epochs', [[1, 2], mask], 'precomputed_epoch_splits')):
+        refused_rows = mask if name == 'epochs' else rows
+        with pytest.raises(Exception) as refused:
+            ds.select(refused_rows)
+        with pytest.raises(type(refused.value)):
+            _select_rows(ds, refused_rows)
+        path = tmp_path / f'{name}.pkl'
+        if legacy:
+            with open(path, 'wb') as f:
+                pickle.dump(rows, f)
+        else:
+            save_precomputed_split(ds, rows, path)
+        args = _args(tmp_path / 'ds', **{key: str(path)})
+        for train_mode in (False, True):
+            with pytest.raises(type(refused.value)):
+                prepare_dataset(args, train_mode=train_mode)
+
+
 def _numpy_batch_masks(ds, id_sets):
     # The test and validation masks as prepare_dataset computed them from
     # the cell ids made into a numpy array of strings
