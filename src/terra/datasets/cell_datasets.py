@@ -10,6 +10,7 @@ from torch.utils.data import Dataset
 from .compact import (check_n_nonzero_tokens, data_segment_length,
                       expand_compact_item, is_compact,
                       layout_n_nonzero_tokens)
+from .gene_filter import drop_tokens_compact, drop_tokens_padded
 
 
 logger = logging.getLogger(__name__)
@@ -79,6 +80,7 @@ class CellBaseDataset(Dataset):
                  truncate_neighbors: bool = False,
                  tokenized_seq_len_cell: int | None = None,
                  gene_panel_lookup=None,
+                 drop_gene_tokens: np.ndarray | None = None,
                  ):
         """
         Torch CellBaseDataset class.
@@ -129,6 +131,18 @@ class CellBaseDataset(Dataset):
             metatokens in training (tokens, values, segments and positions
             0), with their metadata 0 as with `pad_special_tokens`. `None`
             (default) reads the stored values.
+        drop_gene_tokens:
+            Inference with a subset of the genes (e.g. a model's training
+            genes, `terra.tokenizers.training_genes`): a bool lookup table
+            over the token ids, `True` for the genes to leave out. They are
+            removed from each stored segment of a row before it is read, and
+            the segment's other entries move up
+            (`terra.datasets.gene_filter`): compact rows and padded rows
+            stored with longer segments than the model reads are refilled
+            from their stored genes; rows stored at the read length lose the
+            genes. The lengths the length-grouped sampler uses still count
+            the left-out genes, so this is not for training. `None`
+            (default) reads the rows as stored.
         """
         if gt_type not in ['rank', 'counts', 'combined']:
             raise ValueError(f'Invalid "gt_type": {gt_type}.')
@@ -267,6 +281,10 @@ class CellBaseDataset(Dataset):
             if col.endswith('_value')
             and _is_numeric_feature(self.dataset.features[col])
         ]
+
+        # Genes left out of every row at inference (None: none)
+        self.drop_gene_tokens = (None if drop_gene_tokens is None
+                                 else np.asarray(drop_gene_tokens, dtype=bool))
 
         # Gene panel registry: the stored gene_panel values are replaced by
         # the registry's panel values in __getitem__. Rows that get no
@@ -667,8 +685,15 @@ class CellGraphDataset(CellBaseDataset):
         # Retrieve Hugging Face item once
         item = self.dataset[item]
         if self.compact:
+            if self.drop_gene_tokens is not None:
+                # Leave out genes: each segment refilled from its stored genes
+                item = drop_tokens_compact(item, self.drop_gene_tokens)
             # Rebuild the padded gene_tokens / gene_expr of a compact row
             item = expand_compact_item(item)
+        elif self.drop_gene_tokens is not None:
+            # Leave out genes per stored segment (the stride read)
+            item = drop_tokens_padded(item, self.drop_gene_tokens,
+                                      window=self.tokenized_seq_len_cell)
         # A row without a (trained) gene panel gets all metatokens padded
         without_panel = self._apply_gene_panel_lookup(item)
 
@@ -1049,6 +1074,12 @@ class CellNeighborhoodDataset(CellBaseDataset):
 
         # Retrieve Hugging Face item once
         item = self.dataset[item]
+        if self.drop_gene_tokens is not None:
+            # Leave out genes within the cell and the neighborhood segment
+            item = drop_tokens_padded(
+                item, self.drop_gene_tokens,
+                window=[0, self.seq_len_cell,
+                        self.seq_len_cell + self.seq_len_neighborhood])
         # A row without a (trained) gene panel gets all metatokens padded
         without_panel = self._apply_gene_panel_lookup(item)
 

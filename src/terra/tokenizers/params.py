@@ -97,6 +97,14 @@ def tokenizer_params(tokenizer) -> dict:
             and (tokenizer.special_tokens is None
                  or 'gene_panel' in tokenizer.special_tokens)):
         optional['gene_panel_registry_sha256'] = registry.sha256
+    # Recorded only for a tokenization restricted to a gene list (e.g. a
+    # model's training genes), so the records of other datasets are
+    # unchanged; not checked by reconcile_tokenizer_params
+    restrict_to_genes = getattr(tokenizer, 'restrict_to_genes', None)
+    if restrict_to_genes is not None:
+        from .training_genes import genes_sha256
+        optional['restrict_to_genes_sha256'] = genes_sha256(restrict_to_genes)
+        optional['restrict_to_genes_n'] = len(restrict_to_genes)
     try:
         from terra import __version__ as terra_version
     except ImportError:

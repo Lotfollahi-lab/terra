@@ -340,6 +340,14 @@ class CellBaseTokenizer(ABC):
     gene_panel_min_jaccard:
         Jaccard threshold of the panel match instead of the registry's (with
         `gene_panel_registry_path` only).
+    restrict_to_genes:
+        Ensembl IDs the tokenizer may tokenize (e.g. the model's training
+        genes, `terra.tokenizers.training_genes`). Other vocabulary genes are
+        left out after normalization, like genes outside the vocabulary: they
+        count in the normalizations (e.g. cell totals) but are not ranked or
+        tokenized. The gene panel is matched on the unrestricted genes. Its
+        sha256 and size are recorded in `terra_tokenizer_params.json`.
+        `None` (default) tokenizes every vocabulary gene.
     """
     def __init__(
             self,
@@ -398,6 +406,7 @@ class CellBaseTokenizer(ABC):
             storage_format: Literal['padded', 'compact'] = 'padded',
             gene_panel_registry_path: Path | str | None = None,
             gene_panel_min_jaccard: float | str | None = None,
+            restrict_to_genes=None,
             ):
         self.nproc = nproc
         self.processing_mode = processing_mode
@@ -535,6 +544,15 @@ class CellBaseTokenizer(ABC):
             zip(self.coding_miRNA_ids, [True] * len(self.vocab)))
         # Dtype of the stored gene tokens of the compact storage format
         self.token_dtype = token_dtype(self.token_dict)
+        # Genes the tokenizer may tokenize (None: every vocabulary gene)
+        self.restrict_to_genes = (
+            None if restrict_to_genes is None
+            else frozenset(str(gene) for gene in restrict_to_genes))
+        if self.restrict_to_genes is not None:
+            logger.info(
+                f'Tokenizing at most {len(self.restrict_to_genes):,} genes '
+                '(restrict_to_genes); other vocabulary genes are left out '
+                'after normalization.')
 
         # Gene panel registry (opt-in): the gene_panel value is that of the
         # data's panel; without it, the legacy size rule
@@ -593,6 +611,38 @@ class CellBaseTokenizer(ABC):
                 f"'{self.norm_factor_file_path}' (e.g. "
                 f"{gene_ids[invalid][:5].tolist()}).")
         return tie_break_values
+
+    def _gene_columns(self, gene_ids) -> np.ndarray:
+        """
+        Column indices of the genes the tokenizer tokenizes: vocabulary genes
+        (`coding_miRNA_dict`) and, with `restrict_to_genes`, genes in it.
+
+        Parameters
+        ----------
+        gene_ids:
+            Ensembl IDs of the columns (`adata.var['ensembl_id']`).
+
+        Returns
+        ----------
+        columns:
+            Indices of the columns, in column order (duplicated IDs keep all
+            their columns).
+        """
+        in_vocabulary = [self.coding_miRNA_dict.get(gene_id, False)
+                         for gene_id in gene_ids]
+        if self.restrict_to_genes is None:
+            return np.where(in_vocabulary)[0]
+        allowed = [vocab and gene_id in self.restrict_to_genes
+                   for vocab, gene_id in zip(in_vocabulary, gene_ids)]
+        n_vocabulary = len(set(
+            gene_id for vocab, gene_id in zip(in_vocabulary, gene_ids)
+            if vocab))
+        n_allowed = len(set(
+            gene_id for ok, gene_id in zip(allowed, gene_ids) if ok))
+        logger.info(
+            f'restrict_to_genes leaves out {n_vocabulary - n_allowed:,} of '
+            f'{n_vocabulary:,} vocabulary genes of this AnnData.')
+        return np.where(allowed)[0]
 
     def _handle_stored_zeros(self,
                              adata: ad.AnnData,
@@ -1292,9 +1342,7 @@ class CellGraphTokenizer(CellBaseTokenizer):
         # Retrieve gene tokens for genes contained in batch and vocab, i.e.
         # protein-coding and miRNA genes
         logger.info('Retrieving gene tokens.')
-        coding_miRNA_idx = np.where(
-            [self.coding_miRNA_dict.get(
-                gene_id, False) for gene_id in adata.var['ensembl_id']])[0]
+        coding_miRNA_idx = self._gene_columns(adata.var['ensembl_id'])
         coding_miRNA_ids = adata.var['ensembl_id'].iloc[coding_miRNA_idx]
 
         coding_miRNA_tokens_cell = np.array(
@@ -1655,9 +1703,12 @@ class CellGraphTokenizer(CellBaseTokenizer):
         if n_empty_cells > 0:
             # A warning (not only a log record), so that it is shown without
             # logging configuration
+            genes = ('among the genes it tokenizes (the model\'s training '
+                     'genes)' if self.restrict_to_genes is not None
+                     else 'of the model vocabulary')
             message = (
                 f'{n_empty_cells} of {n_cells} cells have no expressed gene '
-                'of the model vocabulary, so their own segment holds only '
+                f'{genes}, so their own segment holds only '
                 'padding and their cell embeddings are empty.')
             if n_shifted_cells > 0:
                 message += (
@@ -2182,9 +2233,7 @@ class CellNeighborhoodTokenizer(CellBaseTokenizer):
         # Retrieve gene tokens for genes contained in dataset and vocab, i.e.
         # protein-coding and miRNA genes
         logger.info('Retrieving gene tokens.')
-        coding_miRNA_idx = np.where(
-            [self.coding_miRNA_dict.get(
-                gene_id, False) for gene_id in adata.var['ensembl_id']])[0]
+        coding_miRNA_idx = self._gene_columns(adata.var['ensembl_id'])
         coding_miRNA_ids = adata.var['ensembl_id'].iloc[coding_miRNA_idx]
 
         coding_miRNA_tokens_cell = np.array(
