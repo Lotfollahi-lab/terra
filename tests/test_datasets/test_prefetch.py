@@ -57,9 +57,11 @@ def test_prefetch_threads(monkeypatch):
     for value, expected in (('0', 0), ('1', 0), (' 2 ', 2), ('', 64)):
         monkeypatch.setenv(P.ENV_THREADS, value)
         assert P.prefetch_threads() == expected
-    monkeypatch.setenv(P.ENV_THREADS, 'many')
-    with pytest.raises(ValueError, match=P.ENV_THREADS):
-        P.prefetch_threads()
+    # values that are not a number of threads raise, naming the variable
+    for value in ('many', '-1', '64.0', '1e3'):
+        monkeypatch.setenv(P.ENV_THREADS, value)
+        with pytest.raises(ValueError, match=f"{P.ENV_THREADS}='{value}'"):
+            P.prefetch_threads()
     with pytest.raises(ValueError):
         P.prefetch_threads(-1)
 
@@ -223,10 +225,11 @@ def test_rows_ahead_read_their_record_batches(mapped, monkeypatch):
     P.read_dataset_rows_ahead(mapped.select([99, 8, 20]), ['cell_id'],
                               [0, 1], threads=4)
     assert read_addresses() == {14, 1}
-    # out-of-range positions are left to the reader; in-memory data and no
-    # threads read nothing
+    # out-of-range positions and missing columns are left to the reader;
+    # in-memory data and no threads read nothing
     calls.clear()
     P.read_dataset_rows_ahead(mapped, ['cell_id'], [3, 100], threads=4)
+    P.read_dataset_rows_ahead(mapped, ['cell_id', 'missing'], [3], threads=4)
     P.read_dataset_rows_ahead(mapped, ['cell_id'], [3], threads=1)
     in_memory = datasets.Dataset.from_dict({'cell_id': ['a', 'b']})
     P.read_dataset_rows_ahead(in_memory, ['cell_id'], [0], threads=4)

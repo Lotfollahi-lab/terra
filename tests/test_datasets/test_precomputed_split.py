@@ -176,6 +176,20 @@ def test_identity_rows_are_read_ahead(tmp_path, monkeypatch):
         assert calls == []
 
 
+def test_split_of_dataset_without_cell_ids_raises_as_before(tmp_path,
+                                                             monkeypatch):
+    # The error of the reader, not of the read-ahead of the recorded rows
+    from datasets import load_from_disk
+    monkeypatch.delenv('TERRA_PREFETCH_THREADS', raising=False)
+    Dataset.from_dict({'tokens': [[i] for i in range(20)]}).save_to_disk(
+        tmp_path / 'ds')
+    ds = load_from_disk(str(tmp_path / 'ds'))
+    with pytest.raises(Exception) as expected:
+        ds.select_columns(['cell_id'])
+    with pytest.raises(type(expected.value)):
+        save_precomputed_split(ds, [1, 2], tmp_path / 'split.pkl')
+
+
 def _same_selection(a, b):
     """The same rows in the same order, with the same format."""
     assert len(a) == len(b)

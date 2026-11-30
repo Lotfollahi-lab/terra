@@ -23,8 +23,11 @@ are forked later).
 
 The number of threads is the ``threads`` argument of the passes, else the
 environment variable ``TERRA_PREFETCH_THREADS``, else 64; 0 or 1 reads
-nothing ahead. Datasets that are not memory-mapped from files are not read
-ahead.
+nothing ahead, and a value that is not a number of threads raises. It is the
+number of each process: every rank of a training job runs the passes with
+its own threads (8 x 64 threads on a node of 8 ranks, reading the same pages
+through the node's page cache). Datasets that are not memory-mapped from
+files are not read ahead.
 """
 
 from __future__ import annotations
@@ -56,7 +59,8 @@ def prefetch_threads(threads: int | None = None) -> int:
     """
     Number of threads to read ahead with: `threads` if given, else the
     environment variable `TERRA_PREFETCH_THREADS`, else 64. 0 for 0 or 1
-    (no reading ahead).
+    (no reading ahead). Raises for a variable that is not a whole number of
+    0 or more.
     """
     if threads is None:
         value = os.environ.get(ENV_THREADS, '').strip()
@@ -65,9 +69,12 @@ def prefetch_threads(threads: int | None = None) -> int:
         try:
             threads = int(value)
         except ValueError:
+            threads = -1
+        if threads < 0:
             raise ValueError(
-                f'{ENV_THREADS}={value!r} is not a number of threads.'
-            ) from None
+                f'{ENV_THREADS}={value!r} is not a number of threads: set it '
+                'to 0 to read nothing ahead, or to the number of threads of '
+                f'each process (default {DEFAULT_THREADS}).')
     threads = int(threads)
     if threads < 0:
         raise ValueError(f'Invalid number of prefetch threads: {threads}.')
@@ -367,6 +374,8 @@ def read_dataset_rows_ahead(dataset, columns, positions,
         return  # left to the reader (which raises)
     table = dataset.data
     table = getattr(table, 'table', table)
+    if any(column not in table.column_names for column in columns):
+        return  # left to the reader (which raises)
     indices = getattr(dataset, '_indices', None)
     if indices is not None:
         import pyarrow as pa
