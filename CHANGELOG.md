@@ -135,11 +135,13 @@ and this project adheres to [Semantic Versioning][].
         the checks of precomputed splits and lengths lists, and the scan of
         the cell ids for held-out batches that a training split does not
         record) read the record batches they need ahead in parallel
-        threads, 64 by default (`TERRA_PREFETCH_THREADS`; 0 turns it off),
-        so that on a network file system with a cold cache the reads overlap
-        instead of waiting for one another. Full passes log their progress
-        and an estimate of the time left; a selection of rows reads only the
-        record batches that hold them.
+        threads, 64 per process by default (`TERRA_PREFETCH_THREADS`; 0
+        turns it off), so that on a network file system with a cold cache
+        the reads overlap instead of waiting for one another. Full passes
+        log their progress and an estimate of the time left (in training, on
+        the first rank of each node); a selection of rows reads only the
+        record batches that hold them (a selection of more than 100,000 rows
+        no longer checks the rest of the table against the layout).
     -   The layout lengths of rows with the same number of segments are
         summed as a matrix: the pass over the 112.6M-row corpus takes about
         a third of the CPU time.

@@ -524,6 +524,12 @@ def layout_n_nonzero_tokens(dataset,
     `tokenized_seq_len_cell` long, or that store padding between genes, are
     counted on their rebuilt padded row.
 
+    Rows that the layout does not fit raise the errors that
+    `CellGraphDataset.__getitem__` would raise for them. The rows checked
+    are the rows counted: the selected rows, and for a selection of more
+    than 100,000 rows the other rows of the groups of `group_rows` rows that
+    hold them; the rows of the other groups are not read.
+
     Parameters
     ----------
     dataset:

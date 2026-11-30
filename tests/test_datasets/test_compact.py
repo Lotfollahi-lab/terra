@@ -1152,6 +1152,42 @@ def test_read_errors_are_raised_and_threads_joined(chunked, monkeypatch):
     assert not _prefetch_threads()
 
 
+def test_layout_check_of_a_selection(monkeypatch):
+    # The rows checked against the layout are the rows counted: the selected
+    # rows, and for a large selection (counted a group of rows at a time)
+    # the other rows of its groups; the rows of the other groups are not read
+    from terra.datasets import compact as C
+    rng = np.random.default_rng(3)
+    parts = []
+    for n_rows, n_seg in ((20, N_NEIGHS + 1), (4, 3)):
+        mis = SEQ * n_seg
+        rows = [np.r_[rng.integers(2, 30000, mis - 2), 0, 0]
+                for _ in range(n_rows)]
+        parts.append(_hf_pair(rows, [r * 0.5 for r in rows],
+                              [n_seg] * n_rows, mis)[1])
+    ds = datasets.concatenate_datasets(parts)  # rows 20-23: 3 segments
+    layout = dict(seq_len_cell=SEQ, n_segments=4, tokenized_seq_len_cell=SEQ,
+                  truncate_neighbors=True, group_rows=8)
+    with pytest.raises(ValueError, match='exceeds the dataset'):
+        layout_n_nonzero_tokens(ds, **layout)
+    expected = layout_n_nonzero_tokens(ds.select(range(20)), **layout)
+    for few_rows in (100_000, 2):
+        monkeypatch.setattr(C, '_FEW_ROWS', few_rows)
+        assert layout_n_nonzero_tokens(
+            ds.select([0, 3, 9, 12]), **layout).tolist() == \
+            expected[[0, 3, 9, 12]].tolist()
+        with pytest.raises(ValueError, match='exceeds the dataset'):
+            layout_n_nonzero_tokens(ds.select([0, 3, 21]), **layout)
+        # row 17 is in the group of rows 16-23
+        if few_rows == 2:
+            with pytest.raises(ValueError, match='exceeds the dataset'):
+                layout_n_nonzero_tokens(ds.select([0, 3, 17]), **layout)
+        else:
+            assert layout_n_nonzero_tokens(
+                ds.select([0, 3, 17]), **layout).tolist() == \
+                expected[[0, 3, 17]].tolist()
+
+
 def test_cell_dataset_lengths_read_ahead(chunked, tokenized, monkeypatch):
     # CellGraphDataset reads ahead with the threads of the environment
     padded = tokenized[('corpus', 'padded', 0)]
