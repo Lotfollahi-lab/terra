@@ -7,8 +7,8 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 
-from .compact import (check_n_nonzero_tokens, data_segment_length,
-                      expand_compact_item, is_compact,
+from .compact import (_folder_record, check_n_nonzero_tokens,
+                      data_segment_length, expand_compact_item, is_compact,
                       layout_n_nonzero_tokens)
 
 
@@ -78,6 +78,7 @@ class CellBaseDataset(Dataset):
                  pad_special_tokens: bool = False,
                  truncate_neighbors: bool = False,
                  tokenized_seq_len_cell: int | None = None,
+                 gene_panel_lookup=None,
                  ):
         """
         Torch CellBaseDataset class.
@@ -112,6 +113,14 @@ class CellBaseDataset(Dataset):
         sep_gene_tokens_neb:
             If `True`, use separate tokens for genes in neighborhood vs
             index cell.
+        gene_panel_lookup:
+            `terra.datasets.special_values.GenePanelLookup` of a gene panel
+            registry: each row's `gene_panel_value` is replaced by the value
+            of its batch's panel when it is read, before anything else reads
+            it (metatoken and metadata), and the rows the dataset reads are
+            checked when it is built (`GenePanelLookup.check`, whose summary
+            is kept as `gene_panel_summary`). `None` (default) reads the
+            stored values.
         """
         if gt_type not in ['rank', 'counts', 'combined']:
             raise ValueError(f'Invalid "gt_type": {gt_type}.')
@@ -250,6 +259,24 @@ class CellBaseDataset(Dataset):
             if col.endswith('_value')
             and _is_numeric_feature(self.dataset.features[col])
         ]
+
+        # Gene panel registry: the stored gene_panel values are replaced by
+        # the registry's panel values in __getitem__
+        self.gene_panel_lookup = gene_panel_lookup
+        self.gene_panel_summary = None
+        if gene_panel_lookup is not None:
+            recorded = (_folder_record(self.dataset) or {}).get(
+                'gene_panel_registry_sha256')
+            if (recorded is not None
+                    and gene_panel_lookup.registry_sha256 is not None
+                    and recorded != gene_panel_lookup.registry_sha256):
+                raise ValueError(
+                    "The dataset was tokenized with gene panel registry "
+                    f"{recorded[:12]}, but is read with registry "
+                    f"{gene_panel_lookup.registry_sha256[:12]}: their panel "
+                    "values differ. Read it with the registry it was "
+                    "tokenized with.")
+            self.gene_panel_summary = gene_panel_lookup.check(self.dataset)
 
     def __len__(self) -> int:
         return self.len
@@ -600,6 +627,10 @@ class CellGraphDataset(CellBaseDataset):
         if self.compact:
             # Rebuild the padded gene_tokens / gene_expr of a compact row
             item = expand_compact_item(item)
+        if self.gene_panel_lookup is not None:
+            # The registry's panel value of the row (before the metatokens
+            # and the metadata read it)
+            self.gene_panel_lookup(item)
 
         # TODO: add special tokens from token dict directly (1 value per row)
         item['tissue_token'] = torch.tensor([103])
@@ -975,6 +1006,10 @@ class CellNeighborhoodDataset(CellBaseDataset):
 
         # Retrieve Hugging Face item once
         item = self.dataset[item]
+        if self.gene_panel_lookup is not None:
+            # The registry's panel value of the row (before the metatokens
+            # and the metadata read it)
+            self.gene_panel_lookup(item)
 
         # TODO: add special tokens from token dict directly (1 value per row)
         item['tissue_token'] = torch.tensor([103])

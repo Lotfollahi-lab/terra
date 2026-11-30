@@ -373,6 +373,11 @@ def check_gene_panel_label_range(readers, base: int, n_panels: int) -> None:
 
 def _first_int(value) -> int:
     """First value of a metatoken entry of an item (tensor, array or list)."""
+    try:
+        # A tensor or array of one value (the torch format of the columns)
+        return int(value.item())
+    except (AttributeError, ValueError, RuntimeError):
+        pass
     if hasattr(value, 'reshape'):
         flat = value.reshape(-1)
         return int(flat[0]) if len(flat) else 0
