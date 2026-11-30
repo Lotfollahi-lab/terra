@@ -34,6 +34,8 @@ sys.stdout.write(re.sub(r"\$\{(TERRA_[A-Z_]+)\}",
                         lambda m: os.environ.get(m.group(1), m.group(0)), text))
 PYEOF
 
+# GPU_MODEL (below) comes from the job config only, not from the environment
+unset GPU_MODEL
 eval $(python3 ${ADVANCED_BASH_SCRIPT_PATH}/parse_config.py "$_TERRA_EXPANDED_CONFIG")
 
 echo "QUEUE=$QUEUE"                 # Queue name
@@ -50,6 +52,63 @@ echo "RUN_NAME=$RUN_NAME"              # Run name (default empty)
 echo "RUNNER_SCRIPT=$RUNNER_SCRIPT"         # Script name (default empty)
 echo "OUTPUT_DIR=$OUTPUT_DIR"               # Output directory (default empty)
 echo "LOG_DIR=$LOG_DIR"               # Log directory (default empty)
+
+# GPU model (optional): GPU_MODEL in the job config (under job_requirement),
+# the model name as `lshosts -gpu -w` prints it, e.g. NVIDIAH200. LSF then
+# starts the job only on GPUs of that model. Without it, any GPU with 80 GB
+# qualifies (A100 / H100 80 GB or H200), so a recipe that needs more than 80 GB
+# per GPU only runs where the job happens to land. Only the job config sets it
+# (GPU_MODEL is unset before parse_config runs); null, ~, false or an empty
+# value mean no GPU model.
+GPU_MODEL="${GPU_MODEL:-}"
+# (only for the -gpu requirement below: not passed on to the job's environment)
+export -n GPU_MODEL
+case "$(printf '%s' "$GPU_MODEL" | tr '[:upper:]' '[:lower:]')" in
+    ''|none|null|'~'|false|no|off) GPU_MODEL="" ;;
+    true|yes|on)
+        echo "ERROR: GPU_MODEL '$GPU_MODEL' is a YAML boolean, not a GPU model name (see lshosts -gpu -w)." >&2
+        exit 1 ;;
+esac
+if [ -n "$GPU_MODEL" ] && ! [[ "$GPU_MODEL" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+    echo "ERROR: GPU_MODEL '$GPU_MODEL' is not a GPU model name (see lshosts -gpu -w)." >&2
+    exit 1
+fi
+
+# "host gpu_model" for each GPU in `lshosts -gpu -w` output on stdin (the
+# lines of a host's further GPUs start with a blank)
+_terra_gpus() {
+    awk '$1 == "HOST_NAME" { c = 0; for (i = 2; i <= NF; i++) if ($i == "gpu_model") c = i; next }
+         c && NF { if (/^[ \t]/) print host, $(c - 1); else { host = $1; print host, $c } }' | sort -u
+}
+
+# LSF accepts a GPU model that no host has, and the job then pends for ever
+if [ -n "$GPU_MODEL" ]; then
+    if command -v lshosts > /dev/null 2>&1; then
+        _TERRA_LSHOSTS_GPU="$(lshosts -gpu -w 2> /dev/null || true)"
+        _TERRA_GPUS="$(_terra_gpus <<< "$_TERRA_LSHOSTS_GPU")"
+        _TERRA_GPU_HOSTS="$(awk -v m="$GPU_MODEL" '($2 "") == m { print $1 }' <<< "$_TERRA_GPUS")"
+        if [ -n "$_TERRA_GPU_HOSTS" ]; then
+            echo "Hosts with GPU model $GPU_MODEL: $(paste -sd " " - <<< "$_TERRA_GPU_HOSTS")"
+        elif [ -n "$_TERRA_GPUS" ]; then
+            _TERRA_GPU_MODELS="$(awk '{ print $2 }' <<< "$_TERRA_GPUS" | sort -u)"
+            echo "ERROR: no host has GPU model '$GPU_MODEL'. GPU models (lshosts -gpu -w): $(paste -sd " " - <<< "$_TERRA_GPU_MODELS")" >&2
+            exit 1
+        elif [ -n "$_TERRA_LSHOSTS_GPU" ]; then
+            # (no gpu_model column: a whole-word match instead)
+            if ! grep -qwF -- "$GPU_MODEL" <<< "$_TERRA_LSHOSTS_GPU"; then
+                echo "ERROR: no host has GPU model '$GPU_MODEL' (see lshosts -gpu -w)." >&2
+                exit 1
+            fi
+        else
+            echo "WARNING: lshosts -gpu -w printed nothing: not checked that a host has GPU model $GPU_MODEL." >&2
+        fi
+    else
+        echo "WARNING: lshosts not found: not checked that a host has GPU model $GPU_MODEL." >&2
+    fi
+fi
+
+GPU_REQUIREMENT="num=${NUM_GPUS_NODE}${GPU_MODEL:+:gmodel=${GPU_MODEL}}:gmem=80000:mode=exclusive_process:block=yes"
+echo "GPU_REQUIREMENT=$GPU_REQUIREMENT"  # LSF -gpu requirement
 
 export CPROFILE_FILE_NAME="${OUTPUT_DIR}/${RUN_NAME}.prof"
 
@@ -92,7 +151,7 @@ bsub <<EOF
 #BSUB -n ${TOTAL_NUM_CORES}
 #BSUB -q "${QUEUE}"
 #BSUB -G s10396
-#BSUB -gpu "num=$NUM_GPUS_NODE:gmem=80000:mode=exclusive_process:block=yes"
+#BSUB -gpu "$GPU_REQUIREMENT"
 #BSUB -M ${MEM_NODE}G
 #BSUB -R "select[mem>${MEM_NODE}G] rusage[mem=${MEM_NODE}G] span[ptile=$NUM_PROCESSES_NODE]"
 

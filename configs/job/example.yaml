@@ -13,6 +13,8 @@ job_requirement:
   QUEUE: "my-queue"                      # Scheduler queue.
   NUM_NODES: 1                           # Compute nodes.
   NUM_GPUS_NODE: 1                       # GPUs per node.
+  # GPU_MODEL: "NVIDIAH200"              # Optional (tiger scripts): only GPUs of this
+  #                                      # model, named as `lshosts -gpu -w` prints it.
   NUM_PROCESSES_NODE: 24                 # Processes per node.
   MEM_NODE: 64                           # Memory per node (GB).
 
