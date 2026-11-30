@@ -28,11 +28,15 @@ from terra.utils.helper import (init_model_from_config, load_checkpoint,
                        sync_cuda)
 from terra.datasets.cell_datasets import CellBaseDataset, init_cell_dataset
 from terra.datasets.compact import padded_row_length
+from terra.datasets.special_values import check_model_special_values
 from terra.datasets.dataloaders import init_dataloader_and_sampler
 from terra.masks.block_masking  import BlockMaskCollator
 from terra.masks.cell_masking import CellMaskCollator
 from terra.models.multimask import EncoderMultiMaskWrapper
 from terra.tokenizers import cell_tokenizers
+from terra.tokenizers.gene_panels import (gene_panel_record, gene_panel_used,
+                                          model_lookup,
+                                          resolve_model_registry)
 from terra.utils.embedding import (create_binary_selection_mask,
                                        compute_mean_unmasked_emb,
                                        compute_softmax_weighted_mean_emb,
@@ -145,6 +149,13 @@ def _check_special_token_columns(dataset: Dataset,
             "data with include_special_tokens=True (as "
             "harmonize_tokenize_embed_pipeline(keep_special_tokens=True) "
             "does), or use keep_special_tokens=False.")
+
+
+def _first_row_value(dataset: Dataset, column: str) -> int:
+    """The value of a metatoken column in the first row (0 without it)."""
+    if column not in dataset.column_names or len(dataset) == 0:
+        return 0
+    return int(np.asarray(dataset[0][column]).reshape(-1)[0])
 
 
 def _excluded_gene_tokens(agg_excluded_genes: list[str] | None,
@@ -323,6 +334,8 @@ def _init_inference_loader(dataset: Dataset,
                            batch_size: int,
                            pin_memory: bool,
                            num_workers: int,
+                           gene_panel_lookup=None,
+                           token_dict: dict | None = None,
                            ) -> torch.utils.data.DataLoader:
     """
     Initialize the dataloader of the inference entry points.
@@ -348,6 +361,13 @@ def _init_inference_loader(dataset: Dataset,
         Dataloader param.
     num_workers:
         Number of workers used.
+    gene_panel_lookup:
+        The model's gene panel lookup (`gene_panels.model_lookup`), with
+        which the cell dataset reads the gene_panel values; `None` reads the
+        stored values.
+    token_dict:
+        The model's token dictionary: with kept special tokens, their values
+        are checked against the model's special value table.
 
     Returns
     -----------
@@ -358,6 +378,9 @@ def _init_inference_loader(dataset: Dataset,
     data = model_config['data']
     if not pad_special_tokens:
         _check_special_token_columns(dataset, meta['special_tokens'])
+        if token_dict is not None:
+            check_model_special_values(model_config, token_dict, dataset,
+                                       gene_panel_lookup)
     truncate_neighbors, tokenized_seq_len_cell = _truncation_settings(
         dataset, data)
 
@@ -394,7 +417,8 @@ def _init_inference_loader(dataset: Dataset,
         nz_spc=data.get('nz_spc', False),
         pad_special_tokens=pad_special_tokens,
         truncate_neighbors=truncate_neighbors,
-        tokenized_seq_len_cell=tokenized_seq_len_cell,)
+        tokenized_seq_len_cell=tokenized_seq_len_cell,
+        gene_panel_lookup=gene_panel_lookup)
 
     # Initialize dataloader
     loader, _ = init_dataloader_and_sampler(
@@ -522,6 +546,11 @@ def embed_dataset(dataset: Dataset,
     # never saw padded special tokens in training)
     pad_spc_tokens = resolve_special_token_padding(
         model_config, keep_special_tokens)
+    # The gene panel values of the model's registry (if it reads the gene
+    # panel and was trained with one)
+    gene_panel_lookup = model_lookup(
+        model_config, model_folder_path, token_dict,
+        pad_special_tokens=pad_spc_tokens)
 
     # Initialize dataloader
     loader = _init_inference_loader(
@@ -531,7 +560,9 @@ def embed_dataset(dataset: Dataset,
         pad_special_tokens=pad_spc_tokens,
         batch_size=batch_size,
         pin_memory=pin_memory,
-        num_workers=num_workers)
+        num_workers=num_workers,
+        gene_panel_lookup=gene_panel_lookup,
+        token_dict=token_dict)
 
     # Load model checkpoint
     _, _, target_encoder, _, _, start_epoch, _ = load_checkpoint(
@@ -793,12 +824,22 @@ def harmonize_tokenize_embed_pipeline(
         'tissue'; one set of values for the whole AnnData) and must exist in
         the model's token dictionary, i.e. the batch must be one the model was
         trained on; otherwise a `ValueError` names what is missing. Has no
-        effect for models without special tokens. Default `False`.
+        effect for models without special tokens. Default `False`. For a
+        model that reads the gene_panel metatoken and was trained with a gene
+        panel registry, the panel is matched on the genes of `adata` that map
+        to Ensembl IDs, before genes are filtered by their pretraining
+        occurrences and `min_cells_per_gene` (with `sample_key`, the same
+        genes for every sample), and cells whose panel is unknown or one the
+        model was not trained on get all their metatokens padded.
 
     Returns
     -----------
     adata : anndata.AnnData
         A harmonized AnnData object with embeddings stored in `adata.obsm`.
+        With `keep_special_tokens` and a gene panel registry,
+        `adata.uns['terra_gene_panel']` records the registry, the matched
+        panel and the value the model was fed
+        (`terra.tokenizers.gene_panels.gene_panel_record`).
     """
     if gene_perturb_df is not None:
         raise ValueError(
@@ -842,11 +883,22 @@ def harmonize_tokenize_embed_pipeline(
     # their values before any processing
     include_special_tokens = (
         keep_special_tokens and bool(model_config['meta']['special_tokens']))
+    gene_panel_registry = None
     if include_special_tokens:
         with open(Path(model_folder_path) / 'token_dictionary.pkl', 'rb') as file:
-            _check_special_token_metadata(
-                adata, pickle.load(file),
-                special_tokens=special_tokens_to_read(model_config))
+            token_dict = pickle.load(file)
+        _check_special_token_metadata(
+            adata, token_dict,
+            special_tokens=special_tokens_to_read(model_config))
+        if gene_panel_used(model_config):
+            # The model's gene panel registry (an error now if the model
+            # folder lacks it); the data's panel is matched on its genes
+            # before harmonization filters genes
+            gene_panel_registry = resolve_model_registry(
+                model_config, model_folder_path, token_dict)
+    match_gene_panel = gene_panel_registry is not None
+    gene_panel_gene_ids = None
+    gene_panel_match = None
     datasets = []
     if sample_key:
         logger.info(f"Harmonizing AnnData...")
@@ -861,7 +913,11 @@ def harmonize_tokenize_embed_pipeline(
                 ensembl_release=ensembl_release,
                 species=species,
                 min_cells_per_gene=0,
-                min_genes_per_cell=0)
+                min_genes_per_cell=0,
+                return_mapped_gene_ids=match_gene_panel)
+        if match_gene_panel:
+            # Every sample is matched on the genes of the whole AnnData
+            adata, gene_panel_gene_ids = adata
         # The genes of the samples are selected by name below, which needs
         # unique gene names (previously an InvalidIndexError after every
         # sample was tokenized)
@@ -915,7 +971,11 @@ def harmonize_tokenize_embed_pipeline(
                 nproc=nproc,
                 processing_mode=processing_mode,
                 add_neigh_cell_ids=add_neigh_cell_ids,
-                include_special_tokens=include_special_tokens)
+                include_special_tokens=include_special_tokens,
+                gene_panel_gene_ids=gene_panel_gene_ids,
+                return_gene_panel_match=match_gene_panel)
+            if match_gene_panel:
+                dataset_sample, gene_panel_match = dataset_sample
             datasets.append(dataset_sample)
             logger.info(f"Tokenized sample {sample}.")
 
@@ -944,7 +1004,10 @@ def harmonize_tokenize_embed_pipeline(
                 ensembl_release=ensembl_release,
                 species=species,
                 min_cells_per_gene=min_cells_per_gene,
-                min_genes_per_cell=min_genes_per_cell)
+                min_genes_per_cell=min_genes_per_cell,
+                return_mapped_gene_ids=match_gene_panel)
+        if match_gene_panel:
+            adata, gene_panel_gene_ids = adata
         if 'batch' in adata.uns:
             adata.obs[batch_key] = adata.uns['batch']
         elif batch_key not in adata.obs:
@@ -964,7 +1027,11 @@ def harmonize_tokenize_embed_pipeline(
             processing_mode=processing_mode,
             add_neigh_cell_ids=add_neigh_cell_ids,
             use_generator=use_generator,
-            include_special_tokens=include_special_tokens)
+            include_special_tokens=include_special_tokens,
+            gene_panel_gene_ids=gene_panel_gene_ids,
+            return_gene_panel_match=match_gene_panel)
+        if match_gene_panel:
+            dataset, gene_panel_match = dataset
 
     if harmonized_adata_save_path:
         logger.info(f"Saving harmonized data...")
@@ -996,6 +1063,12 @@ def harmonize_tokenize_embed_pipeline(
     # Add embeddings to adata
     for key, values in output_embed.items():
         adata.obsm[key] = values
+
+    # Record the gene panel the model was fed (with a registry)
+    if gene_panel_match is not None:
+        adata.uns['terra_gene_panel'] = gene_panel_record(
+            gene_panel_match, gene_panel_registry, model_config, token_dict,
+            batch_value=_first_row_value(dataset, 'batch_value'))
 
     return adata
 
@@ -1146,6 +1219,11 @@ def gene_embed_dataset(dataset: Dataset,
     # never saw padded special tokens in training)
     pad_spc_tokens = resolve_special_token_padding(
         model_config, keep_special_tokens)
+    # The gene panel values of the model's registry (if it reads the gene
+    # panel and was trained with one)
+    gene_panel_lookup = model_lookup(
+        model_config, model_folder_path, token_dict,
+        pad_special_tokens=pad_spc_tokens)
 
     # Initialize dataloader
     loader = _init_inference_loader(
@@ -1155,7 +1233,9 @@ def gene_embed_dataset(dataset: Dataset,
         pad_special_tokens=pad_spc_tokens,
         batch_size=batch_size,
         pin_memory=pin_memory,
-        num_workers=num_workers)
+        num_workers=num_workers,
+        gene_panel_lookup=gene_panel_lookup,
+        token_dict=token_dict)
 
     # Load model checkpoint
     _, _, target_encoder, _, _, start_epoch, _ = load_checkpoint(

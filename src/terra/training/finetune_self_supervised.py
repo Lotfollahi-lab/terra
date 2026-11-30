@@ -34,9 +34,11 @@ from tqdm import tqdm
 
 from terra.datasets.cell_datasets import init_cell_dataset
 from terra.datasets.dataloaders import init_dataloader_and_sampler
+from terra.datasets.special_values import check_model_special_values
 from terra.masks.block_masking import BlockMaskCollator
 from terra.masks.utils import apply_masks
 from terra.training.finetune import _finetune_truncation_settings
+from terra.tokenizers.gene_panels import model_lookup
 from terra.training.train import resolve_seed
 from terra.utils.helper import (init_model_from_config, init_opt,
                                 resolve_special_token_padding,
@@ -209,6 +211,15 @@ def finetune_self_supervised(
     # (warns if the model never saw padded special tokens in training)
     pad_spc_tokens = resolve_special_token_padding(
         model_config, args['finetune'].get('keep_special_tokens', False))
+    # The gene panel values of the pretrained model's registry (if it reads
+    # the gene panel and was trained with one), as at inference: rows of
+    # panels it was not trained on get all metatokens padded
+    gene_panel_lookup = model_lookup(
+        model_config, pretrained_checkpoint_path, token_dict,
+        pad_special_tokens=pad_spc_tokens)
+    if not pad_spc_tokens:
+        check_model_special_values(model_config, token_dict, dataset,
+                                   gene_panel_lookup)
 
     # -- Mask generator + tokenised dataset + dataloader ----------------------
     mask_collator = BlockMaskCollator(
@@ -243,6 +254,7 @@ def finetune_self_supervised(
         sep_gene_tokens_neb=model_config['data']['sep_gene_tokens_neb'],
         nz_spc=model_config['data'].get('nz_spc', False),
         pad_special_tokens=pad_spc_tokens,
+        gene_panel_lookup=gene_panel_lookup,
         # Read like the pretraining data, or, if tokenized for the model with
         # tokenize_adata, with the model's stride, as at inference
         **_finetune_truncation_settings(

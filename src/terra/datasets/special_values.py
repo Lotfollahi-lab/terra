@@ -341,6 +341,39 @@ def check_special_value_range(names,
     raise ValueError(message)
 
 
+def check_model_special_values(model_config: dict,
+                               token_dict: dict,
+                               dataset,
+                               gene_panel_lookup=None,
+                               ) -> None:
+    """
+    `check_special_value_range` for a trained model fed the metatoken values
+    of `dataset` (inference with kept metatokens): its metatokens, table
+    size and token dictionary from its config, and the gene panel values of
+    its lookup (`GenePanelLookup`, if any) instead of the stored ones.
+
+    Raises
+    ----------
+    ValueError:
+        If a value exceeds the model's special value table.
+    """
+    meta, data = model_config['meta'], model_config['data']
+    names = [name for name in (meta.get('special_tokens') or [])
+             if name in SPECIAL_VALUE_NAMES]
+    if not names:
+        return
+    check_special_value_range(
+        names,
+        special_value_maxima(dataset, [
+            name for name in names
+            if not (name == 'gene_panel' and gene_panel_lookup is not None)]),
+        gt_type=meta['gt_type'], nz_spc=data.get('nz_spc', False),
+        n_special_values=model_n_special_values(data, token_dict),
+        vocab_size=len(token_dict), api_version=meta.get('api_version'),
+        gene_panel_max_value=(gene_panel_lookup.max_value
+                              if gene_panel_lookup is not None else None))
+
+
 def check_gene_panel_label_range(readers, base: int, n_panels: int) -> None:
     """
     Raise when a special-token correction mechanism that reads

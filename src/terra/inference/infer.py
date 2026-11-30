@@ -25,10 +25,12 @@ from terra.utils.helper import (init_model, load_checkpoint, log_inference_time,
                        parse_arch_kwargs, parse_protein_init_kwargs,
                        resolve_special_token_padding, sync_cuda)
 from terra.datasets.cell_datasets import CellBaseDataset, init_cell_dataset
+from terra.datasets.special_values import check_model_special_values
 from terra.datasets.dataloaders import init_dataloader_and_sampler
 from terra.masks.block_masking  import BlockMaskCollator
 from terra.masks.cell_masking import CellMaskCollator
 from terra.tokenizers import cell_tokenizers
+from terra.tokenizers.gene_panels import model_lookup
 from terra.utils.embedding import (create_binary_selection_mask,
                                        compute_mean_unmasked_emb,
                                        compute_unmasked_rank_based_weights,
@@ -353,8 +355,15 @@ def infer(args: dict,
     # as in training) and kept
     restrict_special_attention = _restrict_special_attention(
         args, pad_spc_tokens)
+    # The gene panel values of the model's registry (if it reads the gene
+    # panel and was trained with one): the run folder holds its copy
+    gene_panel_lookup = model_lookup(
+        args, load_folder_path, token_dict, pad_special_tokens=pad_spc_tokens)
     if not pad_spc_tokens:
         _check_special_token_columns(dataset, special_tokens)
+        check_model_special_values(
+            {**args, 'meta': {**args['meta'], 'api_version': api_version}},
+            token_dict, dataset, gene_panel_lookup)
 
     # Initialize mask collator
     if block_masking:
@@ -424,7 +433,8 @@ def infer(args: dict,
         # zeroes those positions regardless (unless keep_special_tokens).
         pad_special_tokens=pad_spc_tokens,
         truncate_neighbors=truncate_neighbors,
-        tokenized_seq_len_cell=tokenized_seq_len_cell)
+        tokenized_seq_len_cell=tokenized_seq_len_cell,
+        gene_panel_lookup=gene_panel_lookup)
 
     loader, _ = init_dataloader_and_sampler(
         cell_dataset=cell_dataset,

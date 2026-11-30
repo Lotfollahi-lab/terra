@@ -81,7 +81,8 @@ def harmonize_adata(adata: ad.AnnData,
                     species: str = 'human',
                     min_genes_per_cell: int = 10,
                     min_cells_per_gene: int = 10,
-                    ) -> ad.AnnData:
+                    return_mapped_gene_ids: bool = False,
+                    ) -> ad.AnnData | tuple[ad.AnnData, list[str]]:
     """
     Harmonize an AnnData object prior to tokenization.
 
@@ -112,6 +113,11 @@ def harmonize_adata(adata: ad.AnnData,
     min_cells_per_gene:
         Minimum number of cells a gene must be expressed in for the gene not to be
         filtered.
+    return_mapped_gene_ids:
+        If `True`, also return the Ensembl IDs that the genes of `adata` map
+        to, before genes are filtered by their pretraining occurrences and
+        `min_cells_per_gene` (the gene panel of the data, which a gene panel
+        registry matches; `terra.tokenizers.gene_panels`).
 
     Returns
     -----------
@@ -119,6 +125,9 @@ def harmonize_adata(adata: ad.AnnData,
         A harmonized AnnData object (a new object; `adata` is not modified).
         If `adata.X` does not contain raw counts, its `X` holds the counts of
         `adata.layers['counts']`.
+    mapped_gene_ids : list[str]
+        Only with `return_mapped_gene_ids`: the unique mapped Ensembl IDs, in
+        the order of `adata.var_names`.
     """
     logger.info('STEP 1: DATA VALIDATION...')
     logger.info('Checking that adata.X contains raw counts...')
@@ -224,6 +233,9 @@ def harmonize_adata(adata: ad.AnnData,
             'duplicated columns before harmonization.',
             UserWarning, stacklevel=2)
 
+    # The gene panel of the data, before genes are filtered below
+    mapped_gene_ids = list(dict.fromkeys(matching_ensembl_ids))
+
     # Subset into a new object; the caller's AnnData is never modified
     adata = adata[:, adata.var.index.isin(harmonized_gene_names)].copy()
     if use_counts_from_layers:
@@ -279,4 +291,6 @@ def harmonize_adata(adata: ad.AnnData,
     if 'cell_id' not in adata.obs.keys():
         adata.obs['cell_id'] = adata.obs_names
 
+    if return_mapped_gene_ids:
+        return adata, mapped_gene_ids
     return adata

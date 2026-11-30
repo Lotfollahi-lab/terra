@@ -1062,7 +1062,9 @@ def resolve_model_registry(model_config: dict,
 
 def model_lookup(model_config: dict,
                  model_folder_path: Path | str | None,
-                 token_dict: dict) -> GenePanelLookup | None:
+                 token_dict: dict,
+                 pad_special_tokens: bool = False,
+                 ) -> GenePanelLookup | None:
     """
     The gene panel lookup of a trained model at inference (`None` unless the
     model reads the gene panel and recorded a registry).
@@ -1073,12 +1075,28 @@ def model_lookup(model_config: dict,
     warning. A model that reads the gene panel without a registry gets a
     `LegacyGenePanelWarning`.
 
+    Parameters
+    ----------
+    model_config:
+        The model config (`model_config.yaml` of a model folder, or
+        `params.yaml` of a run folder).
+    model_folder_path:
+        The model (or run) folder, which holds the registry's copy.
+    token_dict:
+        The model's token dictionary.
+    pad_special_tokens:
+        Whether the metatokens are padded at this inference: the gene panel
+        is then read only by correction mechanisms that read
+        `gene_panel_value`, and without them no lookup is needed (`None`).
+
     Raises
     ----------
     ValueError:
         For a rank model, and as `resolve_model_registry`.
     """
     if not gene_panel_used(model_config):
+        return None
+    if pad_special_tokens and not gene_panel_label_readers(model_config):
         return None
     registry = resolve_model_registry(model_config, model_folder_path,
                                       token_dict)
@@ -1100,3 +1118,64 @@ def model_lookup(model_config: dict,
         token_dict, on_unknown='pad', trained_panel_ids=trained,
         labels_read_by=[name for name, _, _ in
                         gene_panel_label_readers(model_config)])
+
+
+def gene_panel_record(match: PanelMatch,
+                      registry: GenePanelRegistry,
+                      model_config: dict,
+                      token_dict: dict,
+                      batch_value: int = 0,
+                      ) -> dict:
+    """
+    Record of the gene panel of data embedded with their metatokens (e.g.
+    ``adata.uns['terra_gene_panel']`` of
+    ``harmonize_tokenize_embed_pipeline``): the registry, the panel the
+    data's genes matched when they were tokenized, and the value the model
+    was fed (0: no panel the model was trained on, so all metatokens were
+    padded).
+
+    Parameters
+    ----------
+    match:
+        The tokenizer's match (`CellBaseTokenizer.last_gene_panel_match`).
+    registry:
+        The model's registry.
+    model_config:
+        The model config (for `data.gene_panel_training_panel_ids`).
+    token_dict:
+        The model's token dictionary.
+    batch_value:
+        The stored batch value of the data (0 without a batch metatoken).
+
+    Returns
+    ----------
+    record:
+        'registry_sha256', 'panel_id' ('' without a match), 'value' (stored
+        at tokenization), 'exact', 'jaccard' (NaN without a match),
+        'closest_panel_id', 'closest_jaccard', 'n_genes',
+        'seen_in_training' (the matched panel is one of the model's training
+        panels), 'value_fed' and 'metatokens_padded'. Only strings, numbers
+        and booleans, so that the AnnData can be written to h5ad.
+    """
+    trained = (model_config.get('data') or {}).get(
+        'gene_panel_training_panel_ids')
+    lookup = registry.lookup(token_dict, on_unknown='pad',
+                             trained_panel_ids=trained)
+    fed = lookup.final_value(int(match.value), int(batch_value))
+    return {
+        'registry_sha256': str(registry.sha256),
+        'panel_id': match.panel_id or '',
+        'value': int(match.value),
+        'exact': bool(match.exact),
+        'jaccard': (float('nan') if match.jaccard is None
+                    else float(match.jaccard)),
+        'closest_panel_id': match.closest_panel_id or '',
+        'closest_jaccard': (float('nan') if match.closest_jaccard is None
+                            else float(match.closest_jaccard)),
+        'n_genes': int(match.n_genes),
+        'seen_in_training': bool(
+            match.panel_id is not None
+            and (trained is None or match.panel_id in trained)),
+        'value_fed': int(fed),
+        'metatokens_padded': bool(fed == 0),
+    }

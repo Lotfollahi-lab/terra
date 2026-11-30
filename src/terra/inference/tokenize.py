@@ -27,6 +27,9 @@ from terra.datasets.dataloaders import init_dataloader_and_sampler
 from terra.masks.block_masking  import BlockMaskCollator
 from terra.masks.cell_masking import CellMaskCollator
 from terra.tokenizers import cell_tokenizers
+from terra.tokenizers.gene_panels import (RANK_REGISTRY_MESSAGE,
+                                          gene_panel_used,
+                                          resolve_model_registry)
 from terra.utils.embedding import (create_binary_selection_mask,
                                        compute_mean_unmasked_emb,
                                        compute_unmasked_rank_based_weights,
@@ -134,10 +137,18 @@ def tokenize_adata(adata: ad.AnnData,
                    use_generator: bool = True,
                    keep_in_memory: bool = False,
                    include_special_tokens: bool = False,
+                   gene_panel_gene_ids: list[str] | None = None,
+                   return_gene_panel_match: bool = False,
                    ) -> Dataset:
     """
     Tokenize an AnnData object based on the parameters in the model config and
     return the tokenized Hugging Face dataset.
+
+    With `include_special_tokens`, a model that reads the gene_panel
+    metatoken and was trained with a gene panel registry (its copy in the
+    model folder, `terra.tokenizers.gene_panels`) gets the value of the
+    registry panel that the data's genes match; data matching no panel get 0
+    and an `UnknownGenePanelWarning`.
 
     Parameters
     -----------
@@ -161,11 +172,21 @@ def tokenize_adata(adata: ad.AnnData,
         Whether to keep dataset in memory.
     include_special_tokens:
         Whether to include special tokens in the tokenized output.
+    gene_panel_gene_ids:
+        Ensembl IDs on which the gene panel is matched instead of
+        `adata.var['ensembl_id']` (with a gene panel registry only), e.g. the
+        genes of the data before harmonization filtered genes
+        (`harmonize_adata(..., return_mapped_gene_ids=True)`).
+    return_gene_panel_match:
+        If `True`, also return the panel match (`gene_panels.PanelMatch`, or
+        `None` if no registry set the gene_panel value).
 
     Returns
     -----------
     dataset : datasets.Dataset
         The tokenized data stored in a Hugging Face dataset.
+    gene_panel_match : gene_panels.PanelMatch | None
+        Only with `return_gene_panel_match`.
     """
     logger.info('STEP 1: LOADING CONFIG...')
     model_config_file_path = Path(model_folder_path) / 'model_config.yaml'
@@ -217,6 +238,18 @@ def tokenize_adata(adata: ad.AnnData,
         # assay-only model can keep its assay token on a new batch
         tokenizer_kwargs['special_tokens'] = special_tokens_to_read(
             model_config)
+        if gene_panel_used(model_config):
+            # The gene panel registry the model was trained with (its copy
+            # in the model folder); without one, the legacy size rule (the
+            # tokenizer warns)
+            with open(token_dictionary_file_path, 'rb') as file:
+                token_dict = pickle.load(file)
+            registry = resolve_model_registry(
+                model_config, model_folder_path, token_dict)
+            if registry is not None:
+                if model_config['meta'].get('gt_type') == 'rank':
+                    raise ValueError(RANK_REGISTRY_MESSAGE)
+                tokenizer_kwargs['gene_panel_registry_path'] = registry.path
     if model_config['data']['tokenizer_type'] == 'cell_neigh':
         Tokenizer = cell_tokenizers.CellNeighborhoodTokenizer
         # Split the input between index cell and neighborhood as in the
@@ -254,7 +287,8 @@ def tokenize_adata(adata: ad.AnnData,
         **{key: model_config['data'][key] for key in TOKENIZER_CONFIG_KEYS
            if key in model_config['data']},
         **tokenizer_kwargs)
-    dataset_dict = tk._tokenize_adata(adata=adata)
+    dataset_dict = tk._tokenize_adata(
+        adata=adata, gene_panel_gene_ids=gene_panel_gene_ids)
     dataset = tk._create_dataset(
         dataset_dict=dataset_dict,
         use_generator=use_generator,
@@ -271,5 +305,7 @@ def tokenize_adata(adata: ad.AnnData,
         type="torch",
         columns=columns,
         output_all_columns=True)
-    
+
+    if return_gene_panel_match:
+        return dataset, tk.last_gene_panel_match
     return dataset

@@ -15,6 +15,7 @@ try:
 except ImportError:  # pragma: no cover - optional dependency
     SamplesLoss = None
 
+from terra.tokenizers.gene_panels import model_lookup
 from terra.utils.helper import (init_model_from_config, load_checkpoint,
                                 log_inference_time,
                                 resolve_special_token_padding, sync_cuda)
@@ -245,6 +246,9 @@ def infer_token_distance(
     # are set up as for the embeddings
     pad_spc_tokens = resolve_special_token_padding(
         model_config, keep_special_tokens)
+    gene_panel_lookup = model_lookup(
+        model_config, model_folder_path, token_dict,
+        pad_special_tokens=pad_spc_tokens)
     loader_original = _init_inference_loader(
         dataset=dataset_original,
         model_config=model_config,
@@ -253,6 +257,8 @@ def infer_token_distance(
         batch_size=batch_size,
         pin_memory=pin_memory,
         num_workers=num_workers,
+        gene_panel_lookup=gene_panel_lookup,
+        token_dict=token_dict,
     )
     loader_perturbed = _init_inference_loader(
         dataset=dataset_perturbed,
@@ -262,6 +268,8 @@ def infer_token_distance(
         batch_size=batch_size,
         pin_memory=pin_memory,
         num_workers=num_workers,
+        gene_panel_lookup=gene_panel_lookup,
+        token_dict=token_dict,
     )
 
     _, _, target_encoder, _, _, _, _ = load_checkpoint(

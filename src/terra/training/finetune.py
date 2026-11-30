@@ -52,7 +52,9 @@ from terra.utils.helper import (init_model_from_config, load_checkpoint,
                                 apply_peft, resolve_special_token_padding)
 from terra.datasets.cell_datasets import init_cell_dataset
 from terra.datasets.dataloaders import init_dataloader_and_sampler
+from terra.datasets.special_values import check_model_special_values
 from terra.inference.embed import _truncation_settings
+from terra.tokenizers.gene_panels import model_lookup
 from terra.masks.block_masking  import BlockMaskCollator
 from terra.masks.cell_masking import CellMaskCollator
 from terra.utils.distributed import init_distributed
@@ -515,11 +517,21 @@ def finetune(
     # (warns if the model never saw padded special tokens in training)
     pad_spc_tokens = resolve_special_token_padding(
         model_config, args['finetune'].get('keep_special_tokens', False))
+    # The gene panel values of the pretrained model's registry (if it reads
+    # the gene panel and was trained with one), as at inference: rows of
+    # panels it was not trained on get all metatokens padded
+    gene_panel_lookup = model_lookup(
+        model_config, pretrained_checkpoint_path, token_dict,
+        pad_special_tokens=pad_spc_tokens)
 
     # The data are read like the pretraining data, or, if tokenized for the
     # model with tokenize_adata, with the model's stride, as at inference; a
-    # finetuning config may override the truncation settings
+    # finetuning config may override the truncation settings, and kept
+    # metatokens are checked against the model's special value table
     def truncation_settings(dataset):
+        if not pad_spc_tokens:
+            check_model_special_values(model_config, token_dict, dataset,
+                                       gene_panel_lookup)
         return _finetune_truncation_settings(
             dataset, model_config['data'], args['data'])
 
@@ -560,6 +572,7 @@ def finetune(
         sep_gene_tokens_neb=model_config['data']['sep_gene_tokens_neb'],
         nz_spc=model_config['data'].get('nz_spc', False),
         pad_special_tokens=pad_spc_tokens,
+        gene_panel_lookup=gene_panel_lookup,
         **truncation_settings(train_dataset)
     )
 
@@ -603,6 +616,7 @@ def finetune(
             sep_gene_tokens_neb=model_config['data']['sep_gene_tokens_neb'],
             nz_spc=model_config['data'].get('nz_spc', False),
             pad_special_tokens=pad_spc_tokens,
+            gene_panel_lookup=gene_panel_lookup,
             **truncation_settings(val_dataset)
         )
 
@@ -644,6 +658,7 @@ def finetune(
         sep_gene_tokens_neb=model_config['data']['sep_gene_tokens_neb'],
         nz_spc=model_config['data'].get('nz_spc', False),
         pad_special_tokens=pad_spc_tokens,
+        gene_panel_lookup=gene_panel_lookup,
         **truncation_settings(eval_dataset)
     )
 
