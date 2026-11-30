@@ -92,6 +92,7 @@ from ..preprocessors.normalizers import normalize_by_read_depth
 from ..preprocessors.normalizers import normalize_by_seurat
 from ..preprocessors.normalizers import normalize_by_shifted_log
 from ..preprocessors.normalizers import normalize_by_pflog1ppf
+from .gene_panels import GenePanelRegistry, LegacyGenePanelWarning
 from .params import write_tokenizer_params
 from .tokenize import (process_gene_expr, process_gene_tokens,
                        rank_gene_order, rank_gene_tokens)
@@ -242,7 +243,12 @@ class CellBaseTokenizer(ABC):
         `['batch']`, `['assay']`, `['species']` and `['tissue']`, all with
         tokens in the token dictionary. Inference passes the model's
         `meta.special_tokens`, so that e.g. an assay-only model can keep its
-        assay token on a batch it was not trained on.
+        assay token on a batch it was not trained on. Without
+        `gene_panel_registry_path`, the gene_panel value is that of
+        `spv_gene_panel<N>` with N the number of var rows of the AnnData (the
+        legacy size rule: panels with the same number of genes share a value,
+        and sizes missing from the token dictionary give 0), and listing
+        'gene_panel' here issues a `LegacyGenePanelWarning`.
     stable_rank_ties:
         If `True`, genes with tied ranking values (and, on the dense path
         without `rank_tie_break_norm_factor`, tied counts) are ordered by
@@ -320,6 +326,19 @@ class CellBaseTokenizer(ABC):
         for any layout read from them. Datasets of one corpus must all be
         written with the same format to be concatenated. See
         `terra.datasets.compact`.
+    gene_panel_registry_path:
+        Gene panel registry (`terra.tokenizers.gene_panels`, built for the
+        token dictionary). With it, the gene_panel value is that of the
+        registry panel whose member set the tokenizable genes of the AnnData
+        (vocabulary genes of `adata.var['ensembl_id']`) equal, else of the
+        member set with the best Jaccard index reaching the registry's
+        threshold; data matching no panel get 0 (padding) with an
+        `UnknownGenePanelWarning`. Its sha256 is recorded in
+        `terra_tokenizer_params.json`. Default `None` keeps the legacy size
+        rule (see `special_tokens`).
+    gene_panel_min_jaccard:
+        Jaccard threshold of the panel match instead of the registry's (with
+        `gene_panel_registry_path` only).
     """
     def __init__(
             self,
@@ -376,6 +395,8 @@ class CellBaseTokenizer(ABC):
             seurat_loess_span: float = 0.75,
             eliminate_stored_zeros: bool = False,
             storage_format: Literal['padded', 'compact'] = 'padded',
+            gene_panel_registry_path: Path | str | None = None,
+            gene_panel_min_jaccard: float | str | None = None,
             ):
         self.nproc = nproc
         self.processing_mode = processing_mode
@@ -514,6 +535,33 @@ class CellBaseTokenizer(ABC):
         # Dtype of the stored gene tokens of the compact storage format
         self.token_dtype = token_dtype(self.token_dict)
 
+        # Gene panel registry (opt-in): the gene_panel value is that of the
+        # data's panel; without it, the legacy size rule
+        self.gene_panel_registry_path = gene_panel_registry_path
+        self.gene_panel_min_jaccard = gene_panel_min_jaccard
+        self.gene_panel_registry = None
+        # The panel match of the last tokenized AnnData (registry only)
+        self.last_gene_panel_match = None
+        if gene_panel_registry_path is not None:
+            self.gene_panel_registry = GenePanelRegistry.load(
+                gene_panel_registry_path, self.token_dict)
+            logger.info(
+                f"Gene panel registry '{gene_panel_registry_path}' "
+                f"({self.gene_panel_registry.n_panels} panels, sha256 "
+                f"{self.gene_panel_registry.sha256[:12]}).")
+        elif gene_panel_min_jaccard is not None:
+            raise ValueError("'gene_panel_min_jaccard' requires "
+                             "'gene_panel_registry_path'.")
+        elif (include_special_tokens and special_tokens is not None
+              and 'gene_panel' in special_tokens):
+            warnings.warn(LegacyGenePanelWarning(
+                "special_tokens includes 'gene_panel' without a gene panel "
+                "registry, so its values follow the legacy size rule: panels "
+                "with the same number of genes share a value, and sizes "
+                "missing from the token dictionary become 0 (padding) "
+                "(round-4 A-1). Pass gene_panel_registry_path to key it by "
+                "panel."), stacklevel=2)
+
     def _get_rank_tie_break_values(self,
                                    gene_ids: pd.Series | np.ndarray,
                                    ) -> np.ndarray | None:
@@ -611,12 +659,15 @@ class CellBaseTokenizer(ABC):
 
     def _special_token_values(self,
                               adata: ad.AnnData,
-                              n_cells: int) -> dict:
+                              n_cells: int,
+                              gene_panel_gene_ids=None) -> dict:
         """
         Per-cell special token values of `adata` (special value embedding
         indices, leaving space for <pad>, the zero count embedding and the
         <cls> tokens). Special tokens not in `self.special_tokens` get 0, the
-        padding value, and are not looked up.
+        padding value, and are not looked up. With a gene panel registry, the
+        gene panel is matched on `gene_panel_gene_ids` (Ensembl ids) if
+        given, else on `adata.var['ensembl_id']`.
         """
         spv_dict = {
             k: v for k, v in self.token_dict.items() if k.startswith('spv_')}
@@ -633,10 +684,29 @@ class CellBaseTokenizer(ABC):
                     f"{adata.uns['dataset_id']}_{adata.uns['batch']}")
                 value = (self.token_dict[f'spv_{batch_id_key}']
                          - spv_idx_subtract)
+            elif name == 'gene_panel' and self.gene_panel_registry is not None:
+                match = self.gene_panel_registry.match(
+                    adata.var['ensembl_id'] if gene_panel_gene_ids is None
+                    else gene_panel_gene_ids,
+                    min_jaccard=self.gene_panel_min_jaccard)
+                self.last_gene_panel_match = match
+                value = match.value
+                logger.info(
+                    f'Gene panel: {match.n_genes} vocabulary genes, panel '
+                    f'{match.panel_id} (value {value}, exact {match.exact}).')
             elif name == 'gene_panel':
+                # The legacy size rule (no registry)
                 value = self.token_dict.get(
                     f'spv_gene_panel{len(adata.var_names)}',
                     spv_idx_subtract) - spv_idx_subtract
+                if f'spv_gene_panel{len(adata.var_names)}' not in (
+                        self.token_dict):
+                    logger.warning(
+                        "gene_panel: the token dictionary has no "
+                        f"'spv_gene_panel{len(adata.var_names)}' for the "
+                        f"{len(adata.var_names)} columns of this AnnData, so "
+                        "its gene_panel value is 0 (padding). Use a gene "
+                        "panel registry (gene_panel_registry_path).")
             else:
                 value = (self.token_dict[f'spv_{adata.uns[name]}']
                          - spv_idx_subtract)
@@ -916,6 +986,7 @@ class CellGraphTokenizer(CellBaseTokenizer):
     def _tokenize_adata(self,
                         adata_file_path: Path | str | None = None,
                         adata: ad.AnnData | None = None,
+                        gene_panel_gene_ids=None,
                         ) -> dict:
         """
         Tokenize cells from an `.h5ad` (AnnData) file, equivalent to one
@@ -927,6 +998,10 @@ class CellGraphTokenizer(CellBaseTokenizer):
             Path to AnnData file containing cells to be tokenized.
         adata:
             AnnData object to be tokenized.
+        gene_panel_gene_ids:
+            With a gene panel registry, the Ensembl ids the gene panel is
+            matched on instead of `adata.var['ensembl_id']` (e.g. the genes
+            of the data before inference drops genes in harmonization).
 
         Returns
         ----------
@@ -1593,7 +1668,8 @@ class CellGraphTokenizer(CellBaseTokenizer):
         # Leave space for <pad>, (optional) zero count embedding, and
         # <cls> tokens
         if self.include_special_tokens:
-            adata_dict.update(self._special_token_values(adata, n_cells))
+            adata_dict.update(self._special_token_values(
+                adata, n_cells, gene_panel_gene_ids=gene_panel_gene_ids))
 
         return adata_dict
             
@@ -1786,6 +1862,7 @@ class CellNeighborhoodTokenizer(CellBaseTokenizer):
     def _tokenize_adata(self,
                         adata_file_path: Path | str | None = None,
                         adata: ad.AnnData | None = None,
+                        gene_panel_gene_ids=None,
                         ) -> dict:
         """
         Tokenize cells from an `.h5ad` (anndata) file.
@@ -1796,6 +1873,10 @@ class CellNeighborhoodTokenizer(CellBaseTokenizer):
             Path to anndata file containing cells to be tokenized.
         adata:
             AnnData object to be tokenized.
+        gene_panel_gene_ids:
+            With a gene panel registry, the Ensembl ids the gene panel is
+            matched on instead of `adata.var['ensembl_id']` (e.g. the genes
+            of the data before inference drops genes in harmonization).
 
         Returns
         ----------
@@ -2364,7 +2445,8 @@ class CellNeighborhoodTokenizer(CellBaseTokenizer):
         # Store values with right embedding index for count tokenizer
         # Leave space for <pad>, <mask> and <cls> tokens
         if self.include_special_tokens:
-            adata_dict.update(self._special_token_values(adata, n_cells))
+            adata_dict.update(self._special_token_values(
+                adata, n_cells, gene_panel_gene_ids=gene_panel_gene_ids))
 
         return adata_dict
             

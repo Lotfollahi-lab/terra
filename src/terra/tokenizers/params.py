@@ -88,6 +88,15 @@ def tokenizer_params(tokenizer) -> dict:
     storage_format = getattr(tokenizer, 'storage_format', 'padded')
     if storage_format != 'padded':
         optional['storage_format'] = storage_format
+    # Recorded only when a gene panel registry set the stored gene_panel
+    # values (the records of other datasets are unchanged); not an optional
+    # key that train() copies into the model config, which must name the
+    # registry file itself (data.gene_panel_registry_path)
+    registry = getattr(tokenizer, 'gene_panel_registry', None)
+    if (registry is not None and tokenizer.include_special_tokens
+            and (tokenizer.special_tokens is None
+                 or 'gene_panel' in tokenizer.special_tokens)):
+        optional['gene_panel_registry_sha256'] = registry.sha256
     try:
         from terra import __version__ as terra_version
     except ImportError:
@@ -293,6 +302,17 @@ def reconcile_tokenizer_params(data_config: dict):
             mismatches.append(
                 f"{key}: config {data_config[key]!r}, "
                 f"dataset {recorded[key]!r}")
+    # Gene panel values stored with a registry are read with that registry;
+    # a dataset tokenized without one (legacy values) is read with the
+    # configured registry, which remaps them (GenePanelLookup)
+    recorded_registry = recorded.get('gene_panel_registry_sha256')
+    config_registry = data_config.get('gene_panel_registry_sha256')
+    if recorded_registry is not None and recorded_registry != config_registry:
+        mismatches.append(
+            "gene_panel_registry: the dataset was tokenized with gene panel "
+            f"registry {recorded_registry[:12]}, the config gives "
+            f"{config_registry[:12] if config_registry else 'none'}; set "
+            "data.gene_panel_registry_path to that registry")
     for kind, used_key in (('pf_targets', 'uses_pf_targets'),
                            ('norm_factor', 'uses_norm_factors')):
         if not recorded[used_key]:
