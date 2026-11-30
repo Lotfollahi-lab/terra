@@ -12,6 +12,17 @@ and this project adheres to [Semantic Versioning][].
 
 ### Added
 
+-   Gene panel registry (`terra.tokenizers.gene_panels`, opt-in with
+    `data.gene_panel_registry_path`): the gene_panel metatoken is keyed by the
+    panel of a dataset (its tokenizable genes, near-identical panels merged)
+    instead of its number of genes, under which different panels of equal
+    size shared a value and unlisted sizes were padded. An existing corpus is
+    read with the registry's values without re-tokenizing it. The registry
+    travels with the model (run folder, Hub bundles); at inference, new data
+    get the panel their genes match, and cells whose panel is unknown or was
+    not seen in training get all metatokens padded. Without a registry,
+    tokenization, training and inference are unchanged, and models that read
+    the gene panel warn about the legacy rule.
 -   Compact storage of cell-graph tokenized datasets
     (`CellGraphTokenizer(storage_format='compact')`): rows are stored without
     padding and in the dtypes the model reads, which makes a corpus many times
@@ -271,6 +282,11 @@ and this project adheres to [Semantic Versioning][].
 
 ### Fixed
 
+-   Metatoken values are checked against the model's special value table at
+    the start of training and at inference with kept metatokens, so a value
+    outside the table is a clear error that names the required
+    `data.n_special_values`, instead of an index error (CPU) or a
+    device-side assert (GPU) at the first batch holding it.
 -   Pretraining with `count_encoding: value_bins` and `data.nz_spc: false`
     (as in the `hst_corpus_110m_knn*` configurations) no longer fails or
     hangs after a batch without padding on a GPU: the padding value

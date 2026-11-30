@@ -36,6 +36,13 @@ data:
   nz_spc: True
   overwrite_batch_value: False
   mega_batch_mult_max: 1000
+  # Gene panel registry (terra.tokenizers.gene_panels; built by
+  # terra-reproducibility analysis/data_preparation/build_gene_panel_registry.py):
+  # without it the gene_panel metatoken follows the legacy size rule (panels
+  # of equal size share a value, round-4 A-1). With it, n_special_values must
+  # be at least the registry's value_scheme.min_n_special_values (the
+  # builder's report prints it).
+  # gene_panel_registry_path: '${TERRA_DATA_DIR}/tokenizer/gene_panel_registry_hst_corpus_110m.json'
 meta:
   api_version: 'v3'
   add_cls: False

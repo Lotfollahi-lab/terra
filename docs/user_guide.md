@@ -167,6 +167,36 @@ computation exactly, set
 `terra.models.gene_transformers.GeneTransformerBaseEncoder.layer_emb_shortcuts
 = False` before embedding.
 
+### Gene panel metatoken
+
+Models can read metatokens (`meta.special_tokens`) such as the assay or the
+gene panel of the data. Without a *gene panel registry*, the gene panel
+metatoken is keyed by the number of genes of a dataset: different panels of
+the same size share a value, and sizes missing from the token dictionary are
+padded. A registry (`terra.tokenizers.gene_panels`, a JSON file built from the
+corpus with terra-reproducibility's `build_gene_panel_registry.py`) keys it by
+the panel itself: datasets with the same tokenizable genes are one panel, and
+panels whose gene sets overlap almost completely (Jaccard index of at least
+0.99) are merged.
+
+- Training opts in with `data.gene_panel_registry_path`. The run folder gets a
+  copy (`gene_panel_registry.json`), and `params.yaml` records its sha256 and
+  the panels of the training data. A corpus tokenized without the registry is
+  read with the registry's values, without re-tokenizing it. A model with
+  `data.nz_spc` needs `data.n_special_values` of at least the registry's
+  `value_scheme.min_n_special_values`; training checks every metatoken value
+  against the model's table before it starts.
+- At inference (`keep_special_tokens=True`), the registry comes from the model
+  folder. New data get the panel their genes match (in
+  `harmonize_tokenize_embed_pipeline`, the genes before harmonization filters
+  them; the match is recorded in `adata.uns['terra_gene_panel']`). Cells whose
+  panel is unknown, or one the model was not trained on, get all their
+  metatokens padded, with a warning: this is how training presents padded
+  metatokens, whereas an unknown panel next to kept metatokens never occurs in
+  training.
+- Models trained without a registry, such as TERRA-96M and TERRA-112M, are run
+  as before.
+
 ## In-silico perturbation
 
 `perturb_dataset` edits the gene tokens of a tokenized `dataset`; re-embedding the

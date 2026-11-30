@@ -18,7 +18,8 @@
 #    mask.special_token_pad_ratio 0.3 (the flagship hst_corpus_110m.yaml
 #    also sets data.nz_spc and meta.new_spc true with metatokens; they
 #    change how metatokens are encoded). Never 'batch' (round-5 F-2, F-7)
-#    or 'gene_panel' (round-4 A-1).
+#    or 'gene_panel' without data.gene_panel_registry_path (round-4 A-1;
+#    see hst_corpus_110m.yaml).
 # 2. Batch size: 54 per GPU, global 864 on 16 GPUs. ESTIMATE from
 #    CPU-measured activation memory (devaudit/overnight/seq512/SEQ512.md 4):
 #    the memory fraction of TERRA-96M's 144 per GPU at 10 x 256, with every

@@ -113,3 +113,18 @@ the model inputs equal those of the padded format.
     to_padded
     layout_n_nonzero_tokens
 ```
+
+Gene panel registries key the gene_panel metatoken by panel identity (see
+the user guide); training reads one with `data.gene_panel_registry_path`, and
+inference uses the copy in the model folder.
+
+```{eval-rst}
+.. currentmodule:: terra.tokenizers.gene_panels
+
+.. autosummary::
+    :toctree: generated
+
+    GenePanelRegistry
+    build_registry
+    write_registry
+```
