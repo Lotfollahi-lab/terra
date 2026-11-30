@@ -120,8 +120,11 @@ class CellBaseDataset(Dataset):
             of its batch's panel when it is read, before anything else reads
             it (metatoken and metadata), and the rows the dataset reads are
             checked when it is built (`GenePanelLookup.check`, whose summary
-            is kept as `gene_panel_summary`). `None` (default) reads the
-            stored values.
+            is kept as `gene_panel_summary`). Rows that get no panel the
+            model was trained on (value 0, at inference) have all their
+            metatokens padded, as `pad_special_tokens` pads them, when
+            'gene_panel' is one of `special_tokens` and they are kept.
+            `None` (default) reads the stored values.
         """
         if gt_type not in ['rank', 'counts', 'combined']:
             raise ValueError(f'Invalid "gt_type": {gt_type}.')
@@ -262,17 +265,57 @@ class CellBaseDataset(Dataset):
         ]
 
         # Gene panel registry: the stored gene_panel values are replaced by
-        # the registry's panel values in __getitem__
+        # the registry's panel values in __getitem__. Rows that get no
+        # panel the model was trained on (inference) have all their
+        # metatokens padded when the metatokens are kept and include
+        # gene_panel (GenePanelLookup)
         self.gene_panel_lookup = gene_panel_lookup
         self.gene_panel_summary = None
+        self.pad_metatokens_without_panel = (
+            gene_panel_lookup is not None and not pad_special_tokens
+            and 'gene_panel' in special_tokens)
         if gene_panel_lookup is not None:
             if gene_panel_lookup.registry_sha256 is not None:
                 check_dataset_registry(self.dataset,
                                        gene_panel_lookup.registry_sha256)
-            self.gene_panel_summary = gene_panel_lookup.check(self.dataset)
+            self.gene_panel_summary = gene_panel_lookup.check(
+                self.dataset,
+                padded_metatokens=(list(special_tokens)
+                                   if self.pad_metatokens_without_panel
+                                   else None))
 
     def __len__(self) -> int:
         return self.len
+
+    def _apply_gene_panel_lookup(self, item: dict) -> bool:
+        """
+        Give a row read from the Hugging Face dataset the registry's panel
+        value (in place, before the metatokens and the metadata read it).
+
+        Returns
+        ----------
+        without_panel:
+            Whether the row's metatokens are padded because it gets no panel
+            the model was trained on while its metatokens, gene_panel among
+            them, are kept (`_pad_metatoken_slots`).
+        """
+        if self.gene_panel_lookup is None:
+            return False
+        no_panel = self.gene_panel_lookup(item)
+        return no_panel and self.pad_metatokens_without_panel
+
+    def _pad_metatoken_slots(self, item_dict: dict) -> None:
+        """
+        Give the metatoken slots of an item (their tokens and values are
+        already 0) the state the mask collator gives padded metatokens in
+        training: segments and positions 0 as well (coordinates are -inf).
+        """
+        n = self.n_special_tokens
+        for key in ('tokens', 'segments', 'positions'):
+            if key in item_dict:
+                item_dict[key][:n] = 0
+        if 'values' in item_dict:
+            item_dict['values'][:n] = 0.0
 
     def _add_special_seq(self,
                          item: int,
@@ -620,10 +663,8 @@ class CellGraphDataset(CellBaseDataset):
         if self.compact:
             # Rebuild the padded gene_tokens / gene_expr of a compact row
             item = expand_compact_item(item)
-        if self.gene_panel_lookup is not None:
-            # The registry's panel value of the row (before the metatokens
-            # and the metadata read it)
-            self.gene_panel_lookup(item)
+        # A row without a (trained) gene panel gets all metatokens padded
+        without_panel = self._apply_gene_panel_lookup(item)
 
         # TODO: add special tokens from token dict directly (1 value per row)
         item['tissue_token'] = torch.tensor([103])
@@ -820,7 +861,7 @@ class CellGraphDataset(CellBaseDataset):
 
         # Add special tokens
         if self.n_special_tokens > 0:
-            if self.pad_special_tokens:
+            if self.pad_special_tokens or without_panel:
                 # IMPORTANT: each special token slot is ONE sequence
                 # position. `_add_special_seq` iterates over
                 # ``self.special_tokens`` and prepends
@@ -850,6 +891,9 @@ class CellGraphDataset(CellBaseDataset):
                 (item_dict['segments'] != 0) & (
                     torch.arange(len(item_dict['segments'])
                     ) >= self.n_special_tokens)] += self.n_special_tokens
+
+        if without_panel and self.n_special_tokens > 0:
+            self._pad_metatoken_slots(item_dict)
 
         # Expose per-cell metadata (batch_value, assay_value, ...) as
         # scalar fields independent of self.special_tokens.
@@ -999,10 +1043,8 @@ class CellNeighborhoodDataset(CellBaseDataset):
 
         # Retrieve Hugging Face item once
         item = self.dataset[item]
-        if self.gene_panel_lookup is not None:
-            # The registry's panel value of the row (before the metatokens
-            # and the metadata read it)
-            self.gene_panel_lookup(item)
+        # A row without a (trained) gene panel gets all metatokens padded
+        without_panel = self._apply_gene_panel_lookup(item)
 
         # TODO: add special tokens from token dict directly (1 value per row)
         item['tissue_token'] = torch.tensor([103])
@@ -1064,7 +1106,7 @@ class CellNeighborhoodDataset(CellBaseDataset):
 
         # Add special tokens
         if self.n_special_tokens > 0:
-            if self.pad_special_tokens:
+            if self.pad_special_tokens or without_panel:
                 # See CellGraphDataset for the rationale: each
                 # special-token slot is ONE sequence position, so the
                 # per-slot vector must have length 1. Using
@@ -1085,6 +1127,9 @@ class CellNeighborhoodDataset(CellBaseDataset):
                 (item_dict['segments'] != 0) & (
                     torch.arange(len(item_dict['segments'])
                     ) >= self.n_special_tokens)] += self.n_special_tokens
+
+        if without_panel and self.n_special_tokens > 0:
+            self._pad_metatoken_slots(item_dict)
 
         # Expose per-cell metadata (batch_value, assay_value, ...) as
         # scalar fields independent of self.special_tokens.

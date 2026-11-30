@@ -32,8 +32,9 @@ The registry is opt-in (``data.gene_panel_registry_path`` of a model config,
   (``terra.datasets.special_values.GenePanelLookup``);
 - ``train()`` copies the registry into the run folder and records its path,
   its sha256 and the ids of the panels of its training rows in
-  ``params.yaml``; inference uses the model folder's copy, and feeds 0 for
-  panels the model was not trained on.
+  ``params.yaml``; inference uses the model folder's copy, and cells whose
+  panel is unknown or one the model was not trained on get all their
+  metatokens padded (the state training gives metatokens when it pads them).
 
 ``build_registry`` builds a registry from the gene sets of a corpus' batches
 (terra-reproducibility ``analysis/data_preparation/build_gene_panel_registry.py``
@@ -858,7 +859,8 @@ class GenePanelRegistry:
         if n_genes == 0:
             warnings.warn(UnknownGenePanelWarning(
                 'The data has no gene of the vocabulary, so it has no gene '
-                "panel; its gene_panel metatoken is set to 0 (padding)."),
+                "panel; its gene_panel value is 0 (padding), and a model "
+                "with a gene panel registry pads all its metatokens."),
                 stacklevel=2)
             return PanelMatch(None, 0, False, None, None, None, 0)
         index = self._by_sha.get(gene_list_sha256(genes))
@@ -890,7 +892,8 @@ class GenePanelRegistry:
             f"in the gene panel registry '{self.path}': the closest panel is "
             f"{panel['id']} ({panel['n_genes']} genes, Jaccard "
             f"{float(jaccard):.3f} < {float(threshold):g}). Its gene_panel "
-            "metatoken is set to 0 (padding)."), stacklevel=2)
+            "value is 0 (padding), and a model with a gene panel registry "
+            "pads all its metatokens."), stacklevel=2)
         return PanelMatch(None, 0, False, None, panel['id'], float(jaccard),
                           n_genes, intersection, union)
 
@@ -1066,8 +1069,9 @@ def model_lookup(model_config: dict,
 
     Rows of batches without a panel, and rows whose panel is not among the
     model's training panels (`data.gene_panel_training_panel_ids`), get 0
-    (padding) with a warning. A model that reads the gene panel without a
-    registry gets a `LegacyGenePanelWarning`.
+    (padding), and the cell datasets pad all metatokens of these rows, with a
+    warning. A model that reads the gene panel without a registry gets a
+    `LegacyGenePanelWarning`.
 
     Raises
     ----------

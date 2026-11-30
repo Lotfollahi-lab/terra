@@ -66,6 +66,22 @@ def _items(cell_dataset):
     return [cell_dataset[i] for i in range(len(cell_dataset))]
 
 
+def _padded_items(panel_corpus, dataset, **kwargs):
+    """
+    Items of `dataset` with all metatokens padded as training pads them: the
+    items of pad_special_tokens (no lookup) with the segments and positions of
+    the metatoken slots 0, as the mask collator sets them.
+    """
+    items = _items(_cell_dataset(panel_corpus, dataset, None,
+                                 pad_special_tokens=True, **kwargs))
+    n = len(kwargs.get('special_tokens', SPECIAL))
+    for item in items:
+        for key in ('segments', 'positions'):
+            if key in item:
+                item[key][:n] = 0
+    return items
+
+
 def _panel_value(registry, batch_key):
     for panel in registry.panels:
         if batch_key in panel['batches']:
@@ -153,17 +169,37 @@ def test_batches_without_a_panel(panel_corpus):
     for key, n in n_rows.items():
         assert f'{key} (batch value' in str(error.value)
         assert f'not in the registry): {n} rows' in str(error.value)
-    with pytest.warns(UserWarning, match='outside the gene panel registry get '
-                                         'gene_panel 0'):
+    # at inference, all metatokens of these rows are padded
+    with pytest.warns(UserWarning, match=(
+            rf"{sum(n_rows.values())} rows of 2 batches get all their "
+            r"metatokens \(assay, gene_panel, batch\) padded \(set to 0\): "
+            rf"{sum(n_rows.values())} have no panel in the gene panel "
+            r"registry \(14_b")):
         cell = _cell_dataset(panel_corpus, dataset, without_14.lookup(
             panel_corpus.token_dict, on_unknown='pad'))
-    for item in _items(cell):
+    padded = _padded_items(panel_corpus, dataset)
+    for item, reference in zip(_items(cell), padded):
         if _batch_key(item['cell_id']).startswith('14_'):
-            assert int(item['gene_panel_value']) == 0
-            assert int(item['values'][GENE_PANEL_POSITION]) == 0
+            _assert_same(item, reference)
+            for key in ('values', 'tokens', 'segments', 'positions'):
+                assert not item[key][:len(SPECIAL)].any(), key
+            for key in ('assay_value', 'gene_panel_value', 'batch_value'):
+                assert int(item[key]) == 0
         else:
             assert int(item['gene_panel_value']) == _panel_value(
                 without_14, _batch_key(item['cell_id']))
+            assert item['tokens'][:len(SPECIAL)].all()
+    # a dataset without the gene_panel metatoken keeps its metatokens: only
+    # the gene_panel value (metadata) is 0
+    with pytest.warns(UserWarning, match='outside the gene panel registry get '
+                                         'gene_panel 0'):
+        cell = _cell_dataset(panel_corpus, dataset, without_14.lookup(
+            panel_corpus.token_dict, on_unknown='pad'),
+            special_tokens=['assay', 'batch'])
+    for item in _items(cell):
+        assert item['tokens'][:2].all()
+        if _batch_key(item['cell_id']).startswith('14_'):
+            assert int(item['gene_panel_value']) == 0
 
 
 def test_rows_without_batch_values_have_no_panel(panel_corpus):
@@ -212,6 +248,26 @@ def test_cell_neighborhood_dataset(panel_corpus):
         expected = _panel_value(registry, _batch_key(item['cell_id']))
         assert int(item['gene_panel_value']) == expected
         assert int(item['values'][GENE_PANEL_POSITION]) == expected
+    # rows of a panel the model was not trained on: all metatokens padded
+    panel_b = next(p['id'] for p in registry.panels
+                   if '8_b0' in p['batches'])
+    with pytest.warns(UserWarning, match='get all their metatokens'):
+        untrained = _cell_dataset(
+            panel_corpus, dataset, registry.lookup(
+                panel_corpus.token_dict, on_unknown='pad',
+                trained_panel_ids=[p for p in registry.panel_ids
+                                   if p != panel_b]),
+            seq_len_cell=half, n_neighs=1, cls=CellNeighborhoodDataset,
+            truncate_neighbors=False, tokenized_seq_len_cell=None,
+            cell_pos_enc='segment')
+    n = len(SPECIAL)
+    for item, kept in zip(_items(untrained), _items(cell)):
+        if _batch_key(item['cell_id']) == '8_b0':
+            for key in ('values', 'tokens', 'segments', 'positions'):
+                assert not item[key][:n].any(), key
+            assert torch.equal(item['tokens'][n:], kept['tokens'][n:])
+        else:
+            _assert_same(item, kept)
 
 
 def test_dataset_tokenized_with_another_registry_is_refused(panel_corpus):
@@ -248,19 +304,37 @@ def test_panels_the_model_was_not_trained_on_are_padded(panel_corpus, fmt):
     dataset = _load(path)
     n_b = sum(_batch_key(c) == '8_b0' for c in dataset['cell_id'])
     with pytest.warns(UserWarning, match=(
-            rf'{n_b} rows of 1 batches have gene panels the model did not see '
-            rf'in training \({panel_b}\): 8_b0: {n_b} rows')) as record:
+            rf'{n_b} rows of 1 batches get all their metatokens \(assay, '
+            rf'gene_panel, batch\) padded \(set to 0\): {n_b} have gene '
+            rf'panels the model did not see in training \({panel_b}; 8_b0: '
+            rf'{n_b} rows\)')) as record:
         cell = _cell_dataset(panel_corpus, dataset, registry.lookup(
             panel_corpus.token_dict, on_unknown='pad',
             trained_panel_ids=trained))
     assert len([w for w in record if 'did not see' in str(w.message)]) == 1
     assert cell.gene_panel_summary['untrained_rows'] == n_b
     assert panel_b in cell.gene_panel_summary['panel_ids_used']
-    for item in _items(cell):
+    padded = _padded_items(panel_corpus, dataset)
+    for item, reference in zip(_items(cell), padded):
         key = _batch_key(item['cell_id'])
-        expected = 0 if key == '8_b0' else _panel_value(registry, key)
-        assert int(item['gene_panel_value']) == expected
-        assert int(item['values'][GENE_PANEL_POSITION]) == expected
+        if key == '8_b0':
+            # all metatokens padded, as with pad_special_tokens
+            _assert_same(item, reference)
+            assert not item['values'][:len(SPECIAL)].any()
+        else:
+            expected = _panel_value(registry, key)
+            assert int(item['gene_panel_value']) == expected
+            assert int(item['values'][GENE_PANEL_POSITION]) == expected
+            assert item['tokens'][:len(SPECIAL)].all()
+    # a dataset that pads its metatokens anyway is read as without a lookup
+    padded_cell = _cell_dataset(
+        panel_corpus, dataset, registry.lookup(
+            panel_corpus.token_dict, on_unknown='pad',
+            trained_panel_ids=trained), pad_special_tokens=True)
+    reference = _cell_dataset(panel_corpus, dataset, None,
+                              pad_special_tokens=True)
+    for a, b in zip(_items(padded_cell), _items(reference)):
+        _assert_same(a, b)
     # all panels trained: nothing is padded
     with warnings.catch_warnings():
         warnings.simplefilter('error')

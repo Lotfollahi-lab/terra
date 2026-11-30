@@ -436,6 +436,12 @@ class GenePanelLookup:
         such rows (`check`);
     (d) a panel the model was not trained on (`trained`, inference) gets 0.
 
+    A cell dataset that keeps its metatokens and has 'gene_panel' among them
+    pads all metatokens of the rows that get 0 (rules (c) and (d)): a model
+    never sees an unknown gene panel next to kept metatokens, whereas all
+    metatokens padded together is the state training gives them when it pads
+    metatokens (`mask.special_token_pad_ratio`).
+
     The lookup is a few KB and is pickled into the DataLoader workers with
     the cell dataset.
 
@@ -515,18 +521,28 @@ class GenePanelLookup:
             return 0
         return value
 
-    def __call__(self, item: dict) -> dict:
-        """Replace `item['gene_panel_value']` in place (if the item has it)."""
+    def __call__(self, item: dict) -> bool:
+        """
+        Replace `item['gene_panel_value']` in place (if the item has it).
+
+        Returns
+        ----------
+        no_panel:
+            Whether the row has no panel the model was trained on, i.e. its
+            value is now 0 (rules (c) and (d)); `False` for an item without
+            `gene_panel_value`. The cell datasets then pad all metatokens of
+            the row (`CellBaseDataset`).
+        """
         stored = item.get('gene_panel_value')
         if stored is None:
-            return item
+            return False
         value = _first_int(stored)
         batch = (_first_int(item['batch_value']) if 'batch_value' in item
                  else 0)
         new = self.final_value(value, batch)
         if new != value:
             item['gene_panel_value'] = _like(stored, new)
-        return item
+        return new == 0
 
     def batch_name(self, batch: int) -> str:
         """The batch key of a batch value, for messages."""
@@ -547,12 +563,25 @@ class GenePanelLookup:
             listed += f', ... ({len(items)} batches)'
         return listed
 
-    def check(self, dataset, group_rows: int = GROUP_ROWS) -> dict:
+    def check(self, dataset, group_rows: int = GROUP_ROWS,
+              padded_metatokens=None) -> dict:
         """
         Scan the `batch_value` and `gene_panel_value` of the rows `dataset`
         reads (its indices mapping, e.g. an epoch split, is followed), and
         raise or warn about rows the registry gives no panel (see the class
         docstring). Each row read counts once.
+
+        Parameters
+        ----------
+        dataset:
+            The Hugging Face dataset.
+        group_rows:
+            Rows read at a time.
+        padded_metatokens:
+            The metatokens that a cell dataset pads in the rows that get 0
+            (all of its metatokens, see the class docstring), named in the
+            warning about these rows; `None`: only their gene_panel value is
+            0.
 
         Returns
         ----------
@@ -644,33 +673,57 @@ class GenePanelLookup:
                 f"(sha256 {str(self.registry_sha256)[:12]}): "
                 f"{self._listing(unknown)}. Rebuild the registry from the "
                 "silver files of every batch of the corpus.")
-        if unknown_legacy:
-            warnings.warn(
-                f"{sum(unknown_legacy.values())} rows of "
-                f"{len(unknown_legacy)} batches outside the gene panel "
-                "registry get gene_panel 0 (padding): "
-                f"{self._listing(unknown_legacy)}.", UserWarning, stacklevel=2)
-        if untrained:
-            rows = defaultdict(int)
-            for per_batch in untrained.values():
-                for batch, n in per_batch.items():
-                    rows[batch] += n
-            warnings.warn(
-                f"{summary['untrained_rows']} rows of {len(rows)} batches "
-                "have gene panels the model did not see in training "
-                f"({', '.join(sorted(untrained))}): {self._listing(rows)}; "
-                "their gene_panel metatoken is set to 0 (padding).",
-                UserWarning, stacklevel=2)
-        if self.labels_read_by and (unknown or untrained):
-            rows = defaultdict(int, unknown)
-            for per_batch in untrained.values():
-                for batch, n in per_batch.items():
-                    rows[batch] += n
+        untrained_rows = defaultdict(int)
+        for per_batch in untrained.values():
+            for batch, n in per_batch.items():
+                untrained_rows[batch] += n
+        no_panel_rows = defaultdict(int, unknown)
+        for batch, n in untrained_rows.items():
+            no_panel_rows[batch] += n
+        if self.labels_read_by and no_panel_rows:
             raise ValueError(
                 f"{', '.join(self.labels_read_by)} read gene_panel_value as a "
                 "class label, but rows of these batches get gene_panel 0 "
                 "(no panel in the registry, or a panel the model was not "
-                f"trained on), which is no label: {self._listing(rows)}.")
+                f"trained on), which is no label: "
+                f"{self._listing(no_panel_rows)}.")
+        if padded_metatokens and no_panel_rows:
+            reasons = []
+            if unknown:
+                reasons.append(
+                    f"{summary['unknown_rows']} have no panel in the gene "
+                    f"panel registry ({self._listing(unknown)})")
+            if untrained:
+                reasons.append(
+                    f"{summary['untrained_rows']} have gene panels the model "
+                    f"did not see in training ({', '.join(sorted(untrained))}"
+                    f"; {self._listing(untrained_rows)})")
+            warnings.warn(
+                f"{sum(no_panel_rows.values())} rows of {len(no_panel_rows)} "
+                f"batches get all their metatokens "
+                f"({', '.join(padded_metatokens)}) padded (set to 0): "
+                f"{'; '.join(reasons)}. The model never saw an unknown gene "
+                "panel next to kept metatokens, but all metatokens padded "
+                "together is the state training gives them when it pads "
+                "metatokens (mask.special_token_pad_ratio).",
+                UserWarning, stacklevel=2)
+        else:
+            if unknown_legacy:
+                warnings.warn(
+                    f"{sum(unknown_legacy.values())} rows of "
+                    f"{len(unknown_legacy)} batches outside the gene panel "
+                    "registry get gene_panel 0 (padding): "
+                    f"{self._listing(unknown_legacy)}.", UserWarning,
+                    stacklevel=2)
+            if untrained:
+                warnings.warn(
+                    f"{summary['untrained_rows']} rows of "
+                    f"{len(untrained_rows)} batches have gene panels the "
+                    "model did not see in training "
+                    f"({', '.join(sorted(untrained))}): "
+                    f"{self._listing(untrained_rows)}; their gene_panel "
+                    "value is set to 0 (padding).",
+                    UserWarning, stacklevel=2)
         logger.info(
             f"Gene panel registry {str(self.registry_sha256)[:12]}: "
             f"{summary['rows']} rows, {summary['remapped_rows']} with a new "
