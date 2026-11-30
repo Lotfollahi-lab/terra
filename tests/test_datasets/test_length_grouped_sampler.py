@@ -164,6 +164,25 @@ def test_lengths_set_to_another_object_are_converted_again():
     assert list(s) == _reference_order(second, 4, 2, 0, 3, 0, False, 1000)
 
 
+def test_lengths_changed_in_place_are_sorted_as_they_are():
+    # As in the Python sort, lengths changed in place between epochs are
+    # sorted as they are then: a list is converted every epoch, a numpy
+    # array is the array sorted
+    rng = np.random.default_rng(5)
+    for lengths in (rng.integers(0, 50, 400).tolist(),
+                    rng.integers(0, 50, 400).astype(np.int32)):
+        s = CustomDistributedLengthGroupedSampler(
+            _CellDataset(lengths), batch_size=4, num_replicas=2, rank=0,
+            seed=3)
+        assert list(s) == _reference_order(lengths, 4, 2, 0, 3, 0, False,
+                                           1000)
+        lengths[17] = 1000
+        s.set_epoch(1)
+        order = list(s)
+        assert order == _reference_order(lengths, 4, 2, 0, 3, 1, False, 1000)
+        assert order[0] == 17          # the longest cell comes first
+
+
 def test_lengths_whose_negation_overflows_are_sorted_in_python():
     # the numpy sort negates the lengths as int64
     lengths = np.array([5, np.iinfo(np.int64).min, 3, 7] * 25, dtype=np.int64)

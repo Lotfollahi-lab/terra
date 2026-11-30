@@ -95,8 +95,7 @@ class CustomDistributedLengthGroupedSampler(DistributedSampler):
         self.seed = seed
         self.lengths = self.cell_dataset.n_nz_tokens
         self.mega_batch_mult_max = mega_batch_mult_max
-        # The lengths as an integer numpy array (made at the first epoch,
-        # again if self.lengths is set to another object)
+        # A numpy array of lengths and its check (`_integer_lengths`)
         self._length_source = self._length_array = None
 
     def __iter__(self) -> Iterator:
@@ -219,27 +218,34 @@ class CustomDistributedLengthGroupedSampler(DistributedSampler):
         """
         The lengths as a 1-D integer numpy array, or None if they are not
         integers whose negations are int64 (they are then sorted in Python).
-        Converted once per lengths object (`self.lengths`; a list of the 96M
-        cells of the corpus split takes seconds to convert).
+        A numpy array of lengths (`self.lengths`, e.g. the layout lengths of
+        a compact dataset) is checked once: the array sorted is that array,
+        so changes made to it in place are seen. Other sequences (e.g. a
+        list, which may be changed in place between epochs) are converted
+        every epoch (seconds for a list of the 96M cells of the corpus
+        split).
         """
-        if self._length_source is None or (
-                self._length_source[0] is not self.lengths):
-            try:
-                lengths = np.asarray(self.lengths)
-            except Exception:
-                lengths = None
-            int64 = np.iinfo(np.int64)
-            if (lengths is None or lengths.ndim != 1
-                    or lengths.dtype.kind not in 'iu'
-                    or len(lengths) != len(self.lengths)
-                    or (lengths.size and not (
-                        int(lengths.min()) > int64.min
-                        and int(lengths.max()) <= int64.max))):
-                lengths = None
-            # (a tuple: `self.lengths` may be None)
-            self._length_source = (self.lengths,)
-            self._length_array = lengths
-        return self._length_array
+        source = self.lengths
+        if (self._length_source is not None
+                and self._length_source[0] is source):
+            return self._length_array
+        try:
+            lengths = np.asarray(source)
+        except Exception:
+            lengths = None
+        int64 = np.iinfo(np.int64)
+        if (lengths is None or lengths.ndim != 1
+                or lengths.dtype.kind not in 'iu'
+                or len(lengths) != len(source)
+                or (lengths.size and not (
+                    int(lengths.min()) > int64.min
+                    and int(lengths.max()) <= int64.max))):
+            lengths = None
+        if isinstance(source, np.ndarray):
+            self._length_source, self._length_array = (source,), lengths
+        else:
+            self._length_source = self._length_array = None
+        return lengths
 
 
 def _sorted_megabatches(perm: np.ndarray, lengths: np.ndarray,
