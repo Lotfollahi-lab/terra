@@ -640,7 +640,8 @@ def check_n_nonzero_tokens(lengths, dataset, n_check: int = 1000, **layout):
             "checked rows (e.g. it was made for the full rows of the corpus). "
             "Compact datasets derive these lengths from their segment "
             "lengths: remove data.precomputed_n_nonzero_tokens / "
-            "data.precomputed_epoch_n_nonzero_tokens from the config, or "
+            "data.precomputed_epoch_n_nonzero_tokens / "
+            "data.precomputed_test_n_nonzero_tokens from the config, or "
             "rebuild the list for this layout.")
 
 

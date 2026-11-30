@@ -508,6 +508,33 @@ def prepare_dataset(args: dict, train_mode: bool = False):
     if existing:
         ds = ds.remove_columns(existing)
 
+    # Early out with a precomputed evaluation split (data.precomputed_test_split,
+    # e.g. written by terra-reproducibility's save_eval_splits.py): its rows,
+    # checked against the dataset like every precomputed split, are the test
+    # set, without finding them from the cell ids of every row
+    # (data.test_batch_ids / data.val_batch_ids are not read). Evaluation
+    # cells are held out by design, so they are not checked against the
+    # held-out batches; training does not read such a split.
+    if args['data'].get('precomputed_test_split'):
+        file_path = args['data']['precomputed_test_split']
+        if train_mode:
+            raise ValueError(
+                f"data.precomputed_test_split ('{file_path}') selects the "
+                "cells of an evaluation; training reads "
+                "data.precomputed_split or data.precomputed_epoch_splits.")
+        indices, _ = _read_precomputed_split(file_path, ds)
+        if len(indices) and isinstance(indices[0], (list, tuple, np.ndarray)):
+            raise ValueError(
+                f"data.precomputed_test_split ('{file_path}') holds one list "
+                "of rows per epoch; an evaluation split is one list.")
+        test_ds = ds.select(indices)
+        test_ds.set_format(type="torch", columns=test_ds.column_names,
+                           output_all_columns=False)
+        logger.info(
+            f"Test set: the {len(test_ds)} rows of the precomputed evaluation "
+            f"split '{file_path}'.")
+        return None, None, test_ds
+
     # Early outs with precomputed splits
     if args['data'].get('precomputed_epoch_splits'):
         file_path = args['data']['precomputed_epoch_splits']

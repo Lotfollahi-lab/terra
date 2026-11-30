@@ -90,6 +90,13 @@ def infer(args: dict,
     -----------
     args:
         Dictionary containing the hyperparameters from the config file.
+        Optionally, `data.precomputed_test_n_nonzero_tokens` is the path of a
+        pickled list with the lengths of the cells of `dataset` in its order
+        (their gene tokens in the layout the model reads), e.g. the list
+        written with the precomputed evaluation split that `prepare_dataset`
+        selects with `data.precomputed_test_split`. A compact dataset then
+        checks the list at up to 1000 rows instead of deriving the lengths
+        from its rows. Without it, the lengths are derived as before.
     dataset:
         Cell dataset for which embeddings will be inferred.
     load_folder_path:
@@ -374,6 +381,24 @@ def infer(args: dict,
             per_block_mask_ratio=per_block_mask_ratio,
             targets_list=targets_list)
 
+    # Lengths of the cells from a precomputed list (data.
+    # precomputed_test_n_nonzero_tokens, e.g. of a precomputed evaluation
+    # split) instead of deriving them from the rows; inference does not group
+    # cells by length, the cell dataset checks the list
+    n_nonzero_tokens_list = []
+    if args['data'].get('precomputed_test_n_nonzero_tokens'):
+        file_path = args['data']['precomputed_test_n_nonzero_tokens']
+        with open(file_path, 'rb') as f:
+            n_nonzero_tokens_list = pickle.load(f)
+        if len(n_nonzero_tokens_list) != len(dataset):
+            raise ValueError(
+                f"The n_nonzero_tokens list '{file_path}' "
+                "(data.precomputed_test_n_nonzero_tokens) has "
+                f"{len(n_nonzero_tokens_list)} entries, but the dataset has "
+                f"{len(dataset)} rows: it was made for another selection of "
+                "cells.")
+        logger.info(f"Lengths of the cells read from '{file_path}'.")
+
     # Initialize train and test datasets, dataloaders and samplers
     truncate_neighbors, tokenized_seq_len_cell = _truncation_settings(
         dataset, args['data'])
@@ -387,7 +412,7 @@ def infer(args: dict,
         cell_pos_enc=cell_pos_enc,
         special_tokens=special_tokens,
         sampling_strategy=None,
-        n_nonzero_tokens_list=[],
+        n_nonzero_tokens_list=n_nonzero_tokens_list,
         include_cell_id=True,
         sep_gene_tokens_neb=sep_gene_tokens_neb,
         nz_spc=nz_spc,

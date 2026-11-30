@@ -24,6 +24,15 @@ and this project adheres to [Semantic Versioning][].
     read as before. Values are stored as float32, exactly for shifted-log
     models; for other count normalizations `perturb_dataset` refuses fold
     changes on compact datasets, whose results could differ in the last bit.
+-   Evaluation on a precomputed evaluation split with a precomputed lengths
+    list, without the start-up passes over every row of a large corpus:
+    `data.precomputed_test_split` (a split written by
+    `save_precomputed_split`, checked against the dataset) makes
+    `prepare_dataset` return its rows as the test set instead of finding them
+    from the cell ids of every row (training refuses the key), and
+    `data.precomputed_test_n_nonzero_tokens` gives `infer` the cells'
+    lengths, checked against the layout the model reads, instead of deriving
+    them from the rows. Without these keys nothing changes.
 -   New `meta.attention_backend` config option restricting the scaled
     dot-product-attention (SDPA) backends: `auto` (default; excludes
     FlashAttention), `flash` (allows it: lowest memory, largest usable batch
