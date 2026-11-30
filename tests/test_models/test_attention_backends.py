@@ -14,13 +14,26 @@ import terra.models.modules as modules
 
 def test_description_lists_backends_in_pytorch_priority_order():
     from torch.nn.attention import SDPBackend
-    order = [int(b) for b in torch._C._get_sdp_priority_order()]
     backends = modules.resolve_sdpa_backends('auto')
     listed = modules.describe_attention(True, 'auto').split(': ')[-1]
     names = listed.rstrip(')').split(' > ')
     assert sorted(names) == sorted(b.name for b in backends)
+    if not hasattr(torch._C, '_get_sdp_priority_order'):
+        # PyTorch without the priority-order query (e.g. 2.5): the description
+        # keeps the preset's order (modules._in_priority_order)
+        assert names == [b.name for b in backends]
+        return
+    order = [int(b) for b in torch._C._get_sdp_priority_order()]
     ranks = [order.index(int(getattr(SDPBackend, name))) for name in names]
     assert ranks == sorted(ranks)
+
+
+def test_description_without_priority_order_query(monkeypatch):
+    # As on PyTorch 2.5, where torch._C has no _get_sdp_priority_order
+    monkeypatch.delattr(torch._C, '_get_sdp_priority_order', raising=False)
+    backends = modules.resolve_sdpa_backends('auto')
+    listed = modules.describe_attention(True, 'auto').split(': ')[-1]
+    assert listed.rstrip(')').split(' > ') == [b.name for b in backends]
 
 
 @pytest.mark.parametrize('preset', ['auto', 'math', 'flash', 'torch'])
