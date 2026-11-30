@@ -695,10 +695,13 @@ class GenePanelRegistry:
     """
 
     def __init__(self, data: dict, token_dict: dict,
-                 path: str | None = None, sha256: str | None = None):
+                 path: str | None = None, sha256: str | None = None,
+                 raw: bytes | None = None):
         self.data = data
         self.path = path
         self.sha256 = sha256
+        # The bytes of the file (copied into run folders unchanged)
+        self.raw = raw
         self._validate(token_dict)
         self.cohort = data.get('cohort')
         self.threshold = str(data['merge']['jaccard_threshold'])
@@ -740,7 +743,19 @@ class GenePanelRegistry:
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise _invalid(path, f'not a JSON file ({error}).') from error
         return cls(data, token_dict, path=str(path),
-                   sha256=hashlib.sha256(raw).hexdigest())
+                   sha256=hashlib.sha256(raw).hexdigest(), raw=raw)
+
+    def write_copy(self, path: Path | str) -> None:
+        """
+        Write the bytes of the loaded file to `path` (atomically: a temporary
+        file is renamed), so the copy has the registry's sha256.
+        """
+        if self.raw is None:
+            raise ValueError('Only a registry loaded from a file is copied.')
+        path = Path(path)
+        tmp = path.with_name(path.name + '.tmp')
+        tmp.write_bytes(self.raw)
+        os.replace(tmp, path)
 
     def _validate(self, token_dict: dict) -> None:
         data, path = self.data, self.path

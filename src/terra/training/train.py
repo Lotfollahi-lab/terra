@@ -53,10 +53,17 @@ from terra.models.distribution_alignment import (
 from terra.datasets.cell_datasets import (
     init_cell_dataset, rank_special_value_offset)
 from terra.datasets.dataloaders import init_dataloader_and_sampler
+from terra.datasets.special_values import (
+    RANK_REGISTRY_MESSAGE, SPECIAL_VALUE_NAMES, check_dataset_registry,
+    check_gene_panel_label_range, check_special_value_range,
+    special_value_maxima)
 from terra.masks.block_masking  import BlockMaskCollator
 from terra.masks.cell_masking import CellMaskCollator
 from terra.masks.utils import apply_masks, padding_key_masks
 from terra.models.utils import repeat_interleave_batch
+from terra.tokenizers.gene_panels import (
+    REGISTRY_FILE_NAME, GenePanelRegistry, file_sha256,
+    gene_panel_label_readers, legacy_gene_panel_warning)
 from terra.tokenizers.params import reconcile_tokenizer_params
 from terra.utils.distributed import init_distributed
 from terra.utils.schedulers import (ema_momentum_schedule,
@@ -349,6 +356,90 @@ def _check_n_nonzero_lengths(length_lists: list,
                 f"entries, but the training split has {len(dataset)} cells, so "
                 "lengths would be paired with the wrong cells. Rebuild the "
                 "list from the split it is used with.")
+
+
+def _gene_panel_registry(args: dict,
+                         token_dict: dict,
+                         gt_type: str,
+                         train_splits: list,
+                         ):
+    """
+    The gene panel registry of a training run (opt-in) and its lookup.
+
+    The registry is `data.gene_panel_registry_path` (or `paths.
+    gene_panel_registry_path`); its path and sha256 are recorded in
+    `args['data']`, so that `params.yaml` names it. The lookup replaces the
+    stored gene_panel values of the training rows by the panel values of
+    their batches (`terra.datasets.special_values.GenePanelLookup`); it is
+    only built when the model reads the gene panel ('gene_panel' metatoken,
+    or `gene_panel_value` as a correction key). Without a registry such a
+    model gets a `LegacyGenePanelWarning`.
+
+    Returns
+    ----------
+    registry, lookup, label_readers:
+        The registry (`None` without one), the lookup (`None` unless the
+        model reads the gene panel with a registry), and the correction
+        mechanisms reading `gene_panel_value`
+        (`gene_panel_label_readers`).
+
+    Raises
+    ----------
+    ValueError:
+        For a recorded sha256 without a path or with another file, a rank
+        model reading the gene panel with a registry, or training data
+        tokenized with another registry.
+    """
+    data = args['data']
+    path = (data.get('gene_panel_registry_path')
+            or (args.get('paths') or {}).get('gene_panel_registry_path'))
+    configured_sha256 = data.get('gene_panel_registry_sha256')
+    label_readers = gene_panel_label_readers(args)
+    reads_gene_panel = ('gene_panel' in (args['meta']['special_tokens'] or [])
+                        or bool(label_readers))
+    registry = None
+    if path is None:
+        if configured_sha256:
+            raise ValueError(
+                "data.gene_panel_registry_sha256 is set, but "
+                "data.gene_panel_registry_path is not: give the registry "
+                "file.")
+    else:
+        registry = GenePanelRegistry.load(path, token_dict)
+        if configured_sha256 and configured_sha256 != registry.sha256:
+            raise ValueError(
+                f"The gene panel registry '{path}' has sha256 "
+                f"{registry.sha256[:12]}, but the config records "
+                f"data.gene_panel_registry_sha256 {configured_sha256[:12]}: "
+                "the file changed.")
+        data['gene_panel_registry_path'] = str(path)
+        data['gene_panel_registry_sha256'] = registry.sha256
+        logger.info(
+            f"Gene panel registry '{path}' ({registry.n_panels} panels, "
+            f"values {registry.base} to {registry.max_value}, sha256 "
+            f"{registry.sha256[:12]}).")
+    # Data tokenized with a registry hold its panel values
+    for split in train_splits:
+        check_dataset_registry(split, None if registry is None
+                               else registry.sha256)
+    if registry is None:
+        if reads_gene_panel:
+            legacy_gene_panel_warning(
+                'The model reads the gene_panel metatoken',
+                'Set data.gene_panel_registry_path.')
+        return None, None, label_readers
+    if not reads_gene_panel:
+        logger.warning(
+            "A gene panel registry is configured, but the model does not read "
+            "the gene panel ('gene_panel' metatoken or gene_panel_value as a "
+            "correction key): it is recorded and copied, but not used.")
+        return registry, None, label_readers
+    if gt_type == 'rank':
+        raise ValueError(RANK_REGISTRY_MESSAGE)
+    lookup = registry.lookup(
+        token_dict, on_unknown='raise',
+        labels_read_by=[name for name, _, _ in label_readers])
+    return registry, lookup, label_readers
 
 
 def train(args: dict,
@@ -900,6 +991,13 @@ def train(args: dict,
         1 for key in token_dict if "cls" in key) + sum(
         1 for key in token_dict if "spt" in key)
 
+    # Gene panel registry (opt-in): the gene_panel metatoken carries the
+    # panel of the row's batch instead of the legacy size rule's value
+    train_splits = (train_dataset if isinstance(train_dataset, list)
+                    else [train_dataset])
+    gene_panel_registry, gene_panel_lookup, gene_panel_label_readers_ = (
+        _gene_panel_registry(args, token_dict, gt_type, train_splits))
+
     # Define tokenizer-specific params: with add_cls, CLS tokens (index cell
     # and neighborhood for cell_neigh, one per cell for cell_graph) precede
     # the special tokens. The cell_neigh branch compared with
@@ -978,6 +1076,43 @@ def train(args: dict,
                 label_description=(
                     f"special values of the model (n_special_values "
                     f"{n_special_values} + 2)"))
+
+    # Metatoken values beyond the model's special value table fail at the
+    # first batch holding them (IndexError on CPU, device-side assert on
+    # GPU): check the training rows now, on every rank (no process group
+    # exists yet). The gene panel lookup feeds only registry values and 0.
+    metatoken_names = [name for name in args['meta']['special_tokens']
+                       if name in SPECIAL_VALUE_NAMES]
+    if metatoken_names:
+        check_special_value_range(
+            metatoken_names,
+            special_value_maxima(train_splits, [
+                name for name in metatoken_names
+                if not (name == 'gene_panel'
+                        and gene_panel_lookup is not None)]),
+            gt_type=gt_type, nz_spc=nz_spc,
+            n_special_values=n_special_values, vocab_size=vocab_size,
+            gene_panel_max_value=(gene_panel_lookup.max_value
+                                  if gene_panel_lookup is not None
+                                  else None))
+    if gene_panel_lookup is not None:
+        check_gene_panel_label_range(
+            gene_panel_label_readers_, gene_panel_registry.base,
+            gene_panel_registry.n_panels)
+        # Every training row needs a panel (raises otherwise); the panels of
+        # the training rows are recorded, so that inference reads panels the
+        # model never saw (e.g. only in held-out batches) as unknown
+        rows_per_panel = {}
+        for split in train_splits:
+            summary = gene_panel_lookup.check(split)
+            for panel_id, rows in summary['rows_per_panel'].items():
+                rows_per_panel[panel_id] = rows_per_panel.get(
+                    panel_id, 0) + rows
+        args['data']['gene_panel_training_panel_ids'] = sorted(
+            rows_per_panel)
+        logger.info(
+            f"Gene panels of the training rows ({len(rows_per_panel)} of "
+            f"{gene_panel_registry.n_panels}): {rows_per_panel}.")
 
     multiprocessing_context = _dataloader_start_method(num_workers)
 
@@ -1074,6 +1209,25 @@ def train(args: dict,
     save_folder_path = broadcast_from_rank0(save_folder_path)
     if rank==0:
         os.makedirs(save_folder_path, exist_ok=True)
+    # A run folder (e.g. of a resumed run) that holds another gene panel
+    # registry: its checkpoints were trained with other panel values. Checked
+    # on every rank, so that all ranks stop together.
+    run_registry_path = os.path.join(save_folder_path, REGISTRY_FILE_NAME)
+    if gene_panel_registry is not None and os.path.exists(run_registry_path):
+        if file_sha256(run_registry_path) != gene_panel_registry.sha256:
+            raise ValueError(
+                f"The run folder '{save_folder_path}' holds a "
+                f"{REGISTRY_FILE_NAME} with another sha256 than the "
+                f"configured registry '{gene_panel_registry.path}' "
+                f"({gene_panel_registry.sha256[:12]}): its checkpoints were "
+                "trained with other gene panel values. Resume with that "
+                "registry, or train into a new folder.")
+    elif gene_panel_registry is None and os.path.exists(run_registry_path):
+        logger.warning(
+            f"The run folder '{save_folder_path}' holds a "
+            f"{REGISTRY_FILE_NAME}, but no gene panel registry is configured: "
+            "the model config will record none, and inference ignores the "
+            "file.")
 
     # Record the normalization-artifact source paths under args['data'] so they
     # are saved in the model config (allow them to be configured under 'data'
@@ -1114,6 +1268,16 @@ def train(args: dict,
                 logger.warning(
                     f"'{_src_key}' = '{_src}' does not exist; NOT copied into "
                     "the model folder -- inference may mismatch training.")
+
+        # The gene panel registry travels with the model: inference reads
+        # <model_folder>/gene_panel_registry.json. The bytes that were loaded
+        # are written (atomically, as the other ranks may check the file),
+        # so the copy has the sha256 recorded in params.yaml.
+        if gene_panel_registry is not None:
+            gene_panel_registry.write_copy(run_registry_path)
+            logger.info(
+                f"Copied the gene panel registry '{gene_panel_registry.path}' "
+                f"-> {run_registry_path}.")
 
     # Define log/checkpointing paths
     log_file = os.path.join(save_folder_path, f'{write_tag}_r{rank}.csv')
@@ -1269,7 +1433,8 @@ def train(args: dict,
                 sep_gene_tokens_neb=sep_gene_tokens_neb,
                 nz_spc=nz_spc,
                 truncate_neighbors=args['data'].get('truncate_neighbors', False),
-                tokenized_seq_len_cell=args['data'].get('tokenized_seq_len_cell', None))
+                tokenized_seq_len_cell=args['data'].get('tokenized_seq_len_cell', None),
+                gene_panel_lookup=gene_panel_lookup)
             train_cell_datasets.append(cell_d)
 
     else:
@@ -1288,7 +1453,8 @@ def train(args: dict,
             sep_gene_tokens_neb=sep_gene_tokens_neb,
             nz_spc=nz_spc,
             truncate_neighbors=args['data'].get('truncate_neighbors', False),
-            tokenized_seq_len_cell=args['data'].get('tokenized_seq_len_cell', None))
+            tokenized_seq_len_cell=args['data'].get('tokenized_seq_len_cell', None),
+            gene_panel_lookup=gene_panel_lookup)
 
     if isinstance(train_dataset, list):
         train_loaders = []

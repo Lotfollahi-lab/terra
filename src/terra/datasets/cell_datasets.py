@@ -7,9 +7,10 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 
-from .compact import (_folder_record, check_n_nonzero_tokens,
-                      data_segment_length, expand_compact_item, is_compact,
+from .compact import (check_n_nonzero_tokens, data_segment_length,
+                      expand_compact_item, is_compact,
                       layout_n_nonzero_tokens)
+from .special_values import check_dataset_registry
 
 
 logger = logging.getLogger(__name__)
@@ -265,17 +266,9 @@ class CellBaseDataset(Dataset):
         self.gene_panel_lookup = gene_panel_lookup
         self.gene_panel_summary = None
         if gene_panel_lookup is not None:
-            recorded = (_folder_record(self.dataset) or {}).get(
-                'gene_panel_registry_sha256')
-            if (recorded is not None
-                    and gene_panel_lookup.registry_sha256 is not None
-                    and recorded != gene_panel_lookup.registry_sha256):
-                raise ValueError(
-                    "The dataset was tokenized with gene panel registry "
-                    f"{recorded[:12]}, but is read with registry "
-                    f"{gene_panel_lookup.registry_sha256[:12]}: their panel "
-                    "values differ. Read it with the registry it was "
-                    "tokenized with.")
+            if gene_panel_lookup.registry_sha256 is not None:
+                check_dataset_registry(self.dataset,
+                                       gene_panel_lookup.registry_sha256)
             self.gene_panel_summary = gene_panel_lookup.check(self.dataset)
 
     def __len__(self) -> int:

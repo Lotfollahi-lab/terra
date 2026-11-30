@@ -371,6 +371,27 @@ def check_gene_panel_label_range(readers, base: int, n_panels: int) -> None:
             f"offsets to {base} and n_classes to {n_panels}.")
 
 
+def check_dataset_registry(dataset, registry_sha256: str | None) -> None:
+    """
+    Raise when the tokenizer record of a dataset saved to disk names a gene
+    panel registry other than `registry_sha256` (`None`: the dataset is read
+    without a registry). Its stored panel values then belong to that
+    registry. Datasets without a record, or tokenized without a registry,
+    are not checked.
+    """
+    from .compact import _folder_record
+    recorded = (_folder_record(dataset) or {}).get(
+        'gene_panel_registry_sha256')
+    if recorded is not None and recorded != registry_sha256:
+        raise ValueError(
+            "The dataset was tokenized with gene panel registry "
+            f"{recorded[:12]}, but is read "
+            + (f"with registry {registry_sha256[:12]}" if registry_sha256
+               else "without a registry")
+            + ": its stored gene_panel values are that registry's panel "
+            "values. Set data.gene_panel_registry_path to that registry.")
+
+
 def _first_int(value) -> int:
     """First value of a metatoken entry of an item (tensor, array or list)."""
     try:
