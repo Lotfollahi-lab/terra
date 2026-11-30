@@ -279,3 +279,27 @@ def test_rank_models_refuse_a_registry(run_train, panel_corpus):
     with pytest.raises(ValueError, match="cannot be used with gt_type 'rank'"):
         run_train(meta={'gt_type': 'rank'}, data={
             'gene_panel_registry_path': str(panel_corpus.registry_path())})
+
+
+def test_reconcile_refuses_data_of_another_registry(panel_corpus, tmp_path):
+    from terra.tokenizers.params import reconcile_tokenizer_params
+
+    registry = panel_corpus.registry()
+    corpus = str(panel_corpus.registry_corpus('compact'))
+    data = dict(_args(panel_corpus, tmp_path, {
+        'tokenized_data_folder_path': corpus})['data'],
+        pf_targets_file_path=None)
+    reconcile_tokenizer_params(dict(
+        data, gene_panel_registry_sha256=registry.sha256))
+    with pytest.raises(ValueError, match=(
+            'gene_panel_registry: the dataset was tokenized with gene panel '
+            f'registry {registry.sha256[:12]}, the config gives ababab')):
+        reconcile_tokenizer_params(dict(
+            data, gene_panel_registry_sha256='ab' * 32))
+    with pytest.raises(ValueError, match='the config gives none'):
+        reconcile_tokenizer_params(dict(data))
+    # a legacy corpus is read with any registry (its values are remapped)
+    legacy = dict(_args(panel_corpus, tmp_path)['data'],
+                  pf_targets_file_path=None)
+    reconcile_tokenizer_params(dict(
+        legacy, gene_panel_registry_sha256=registry.sha256))
