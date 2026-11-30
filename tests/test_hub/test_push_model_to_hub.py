@@ -190,3 +190,19 @@ def test_folder_that_is_not_a_bundle_is_refused_when_pruning(tmp_path, api):
     hub.push_model_to_hub(run, 'org/TERRA-test', prune_stale=False)
     assert fake.calls[1] == ('upload_folder', ['token_dictionary.pkl'])
     assert fake.files == {'.gitattributes', 'README.md', *BUNDLE}
+
+
+def test_gene_panel_registry_is_part_of_the_bundle(bundle, api):
+    # A registry model: the registry is uploaded
+    fake = api(files=['README.md', *BUNDLE])
+    (bundle / 'gene_panel_registry.json').write_text('{}')
+    hub.push_model_to_hub(bundle, 'org/TERRA-test')
+    assert fake.calls[1][1] == sorted(BUNDLE + ['gene_panel_registry.json'])
+    assert fake.deleted == []
+    # A registry left on the Hub by an earlier upload is deleted when the
+    # bundle has none: inference would read it with this model
+    (bundle / 'gene_panel_registry.json').unlink()
+    hub.push_model_to_hub(bundle, 'org/TERRA-test')
+    assert fake.calls[-2][1] == sorted(BUNDLE)
+    assert fake.deleted == ['gene_panel_registry.json']
+    assert 'gene_panel_registry.json' not in fake.files

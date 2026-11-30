@@ -11,6 +11,8 @@ inference pipeline (``terra.embed_dataset`` /
     gene_count_dictionary.pkl gene occurrence counts (rare-gene filtering)
     norm_factors.csv          (optional) frozen gene-level norm factors
     pf_targets.csv            (optional) frozen PFlog1pPF targets
+    gene_panel_registry.json  (optional) gene panel registry of models that
+                              read the gene_panel metatoken with one
 
 Model family layout on the Hub: one repo per named model
 (``Lotfollahi-lab/TERRA-96M``, ``Lotfollahi-lab/TERRA-<next>``, ...), and git
@@ -67,6 +69,7 @@ BUNDLE_FILES = (
     "gene_count_dictionary.pkl",
     "norm_factors.csv",
     "pf_targets.csv",
+    "gene_panel_registry.json",
     "README.md",
 )
 
@@ -130,6 +133,8 @@ Code & docs: https://github.com/Lotfollahi-lab/terra
 - `token_dictionary.pkl` — gene-token vocabulary
 - `ensembl_dictionary.pkl` — gene-name to Ensembl-ID mapping (harmonization)
 - `gene_count_dictionary.pkl` — gene occurrence counts (rare-gene filtering)
+- `gene_panel_registry.json` (if present) — gene panel registry of the
+  gene_panel metatoken
 
 ## Usage
 """
@@ -182,10 +187,11 @@ def push_model_to_hub(model_folder: str | Path,
     at the root of the Hub repo that ``model_folder`` does not have are deleted
     in the same commit, with a warning that names them -- so renamed/removed
     bundle files (e.g. a pre-rename ``ensembl_dic.pkl``) and optional files of
-    an earlier model (e.g. its ``norm_factors.csv``) don't linger. Nothing else
-    in the repo is deleted (e.g. other files, files in subfolders,
-    ``.gitattributes``); ``README.md`` is replaced by the model card. As it
-    would delete the published model, a folder without ``model_checkpoint.pt``,
+    an earlier model (e.g. its ``norm_factors.csv`` or
+    ``gene_panel_registry.json``) don't linger. Nothing else in the repo is
+    deleted (e.g. other files, files in subfolders, ``.gitattributes``);
+    ``README.md`` is replaced by the model card. As it would delete the
+    published model, a folder without ``model_checkpoint.pt``,
     ``model_config.yaml`` or ``token_dictionary.pkl`` is refused, before
     anything is uploaded, unless ``prune_stale`` is off.
 
