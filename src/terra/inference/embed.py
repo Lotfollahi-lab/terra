@@ -28,6 +28,7 @@ from terra.utils.helper import (init_model_from_config, load_checkpoint,
                        sync_cuda)
 from terra.datasets.cell_datasets import CellBaseDataset, init_cell_dataset
 from terra.datasets.compact import padded_row_length
+from terra.datasets.gene_filter import scan_dataset
 from terra.datasets.special_values import check_model_special_values
 from terra.datasets.dataloaders import init_dataloader_and_sampler
 from terra.masks.block_masking  import BlockMaskCollator
@@ -36,7 +37,12 @@ from terra.models.multimask import EncoderMultiMaskWrapper
 from terra.tokenizers import cell_tokenizers
 from terra.tokenizers.gene_panels import (gene_panel_record, gene_panel_used,
                                           model_lookup,
-                                          resolve_model_registry)
+                                          resolve_model_registry,
+                                          vocabulary_gene_ids)
+from terra.tokenizers.training_genes import (UNS_KEY, GeneExclusionReport,
+                                             TrainingGenes,
+                                             model_has_training_genes,
+                                             resolve_training_genes)
 from terra.utils.embedding import (create_binary_selection_mask,
                                        compute_mean_unmasked_emb,
                                        compute_softmax_weighted_mean_emb,
@@ -327,6 +333,133 @@ def _restrict_special_attention(model_config: dict,
     return bool(restrict) and not pad_special_tokens
 
 
+def _training_gene_filter(dataset: Dataset,
+                          model_folder_path: str | Path | None,
+                          model_config: dict,
+                          token_dict: dict,
+                          training_genes='auto',
+                          full_list: str = 'the INFO log of terra',
+                          ) -> tuple[np.ndarray | None, GeneExclusionReport]:
+    """
+    The genes a model is not given in a tokenized dataset (dataset stage of
+    `terra.tokenizers.training_genes`).
+
+    Resolves the training-gene list; with a list, scans the rows the cell
+    dataset reads (`terra.datasets.gene_filter.scan_dataset`, with the
+    layout of `_truncation_settings`) and warns about the dataset's genes
+    that are left out.
+
+    Parameters
+    -----------
+    dataset:
+        Tokenized Hugging Face dataset.
+    model_folder_path:
+        The model (or run) folder.
+    model_config:
+        Its model config.
+    token_dict:
+        Its token dictionary.
+    training_genes:
+        'auto', a path, a `TrainingGenes` or `None` (see
+        `resolve_training_genes`).
+    full_list:
+        Where the warning says the full list is.
+
+    Returns
+    -----------
+    drop_gene_tokens:
+        The lookup table for the cell dataset (`None`: no list).
+    report:
+        The `GeneExclusionReport` (not applied without a list).
+    """
+    restriction, reason = resolve_training_genes(
+        training_genes, model_folder_path, model_config)
+    if restriction is None:
+        logger.info(f'Training genes: {reason}.')
+        return None, GeneExclusionReport.not_applied(reason, stage='dataset')
+    lut = restriction.untrained_token_lut(token_dict)
+    data = model_config['data']
+    seq_len_cell = int(data['seq_len_cell'])
+    if data['tokenizer_type'] == 'cell_neigh':
+        seq_len_neighborhood = int(data['seq_len_neighborhood'])
+        scan = scan_dataset(
+            dataset, lut, seq_len_cell=seq_len_cell,
+            window=[0, seq_len_cell, seq_len_cell + seq_len_neighborhood],
+            read_lengths=[seq_len_cell, seq_len_neighborhood])
+    else:
+        truncate_neighbors, tokenized_seq_len_cell = _truncation_settings(
+            dataset, data)
+        scan = scan_dataset(
+            dataset, lut, seq_len_cell=seq_len_cell,
+            window=tokenized_seq_len_cell or seq_len_cell,
+            n_read_segments=(int(data['n_segments']) if truncate_neighbors
+                             else None))
+    report = GeneExclusionReport.from_scan(scan, restriction, token_dict)
+    report.warn(full_list, stacklevel=4)
+    return lut, report
+
+
+def _skip_untrained_genes(gene_ids: list,
+                          restriction: TrainingGenes | None,
+                          what: str) -> list:
+    """
+    The requested genes (Ensembl ids) in the training-gene list; the others
+    get no gene embedding (their tokens are left out of the input), with a
+    warning.
+    """
+    if restriction is None:
+        return list(gene_ids)
+    removed = [gene for gene in gene_ids if gene not in restriction.genes]
+    if removed:
+        warnings.warn(
+            f'{len(removed)} requested {what} genes were not present in the '
+            "model's training data and get no embedding: "
+            f"{', '.join(map(str, removed[:10]))}"
+            f"{' ...' if len(removed) > 10 else ''}.", UserWarning,
+            stacklevel=3)
+    return [gene for gene in gene_ids if gene in restriction.genes]
+
+
+def _skip_untrained_tokens(gene_ids: list,
+                           drop_gene_tokens: np.ndarray | None,
+                           token_dict: dict,
+                           what: str) -> list:
+    """
+    The requested genes (token ids) the model is given (not in
+    `drop_gene_tokens`); the others get no gene embedding, with a warning.
+    """
+    if drop_gene_tokens is None:
+        return gene_ids
+    untrained = [g for g in gene_ids
+                 if 0 <= int(g) < len(drop_gene_tokens)
+                 and drop_gene_tokens[int(g)]]
+    if not untrained:
+        return gene_ids
+    id_to_ensembl = {v: k for k, v in token_dict.items()}
+    warnings.warn(
+        f'{len(untrained)} requested {what} genes were not present in the '
+        "model's training data and get no embedding: "
+        + ', '.join(str(id_to_ensembl.get(int(g), g)) for g in untrained[:10])
+        + (' ...' if len(untrained) > 10 else '') + '.', UserWarning,
+        stacklevel=3)
+    untrained = set(int(g) for g in untrained)
+    return [g for g in gene_ids if int(g) not in untrained]
+
+
+def _model_training_genes(model_folder_path: str | Path,
+                          training_genes) -> TrainingGenes | None:
+    """`resolve_training_genes` for a model folder (`None`: no list)."""
+    if training_genes is None or isinstance(training_genes, TrainingGenes):
+        return training_genes
+    with open(Path(model_folder_path) / 'model_config.yaml', 'r') as file:
+        model_config = yaml.safe_load(file)
+    restriction, reason = resolve_training_genes(
+        training_genes, model_folder_path, model_config)
+    if restriction is None:
+        logger.info(f'Training genes: {reason}.')
+    return restriction
+
+
 def _init_inference_loader(dataset: Dataset,
                            model_config: dict,
                            vocab_size: int,
@@ -336,6 +469,7 @@ def _init_inference_loader(dataset: Dataset,
                            num_workers: int,
                            gene_panel_lookup=None,
                            token_dict: dict | None = None,
+                           drop_gene_tokens: np.ndarray | None = None,
                            ) -> torch.utils.data.DataLoader:
     """
     Initialize the dataloader of the inference entry points.
@@ -368,6 +502,9 @@ def _init_inference_loader(dataset: Dataset,
     token_dict:
         The model's token dictionary: with kept special tokens, their values
         are checked against the model's special value table.
+    drop_gene_tokens:
+        Genes left out of the input (`_training_gene_filter`); `None` keeps
+        every gene.
 
     Returns
     -----------
@@ -418,7 +555,8 @@ def _init_inference_loader(dataset: Dataset,
         pad_special_tokens=pad_special_tokens,
         truncate_neighbors=truncate_neighbors,
         tokenized_seq_len_cell=tokenized_seq_len_cell,
-        gene_panel_lookup=gene_panel_lookup)
+        gene_panel_lookup=gene_panel_lookup,
+        drop_gene_tokens=drop_gene_tokens)
 
     # Initialize dataloader
     loader, _ = init_dataloader_and_sampler(
@@ -451,6 +589,7 @@ def embed_dataset(dataset: Dataset,
                   agg_type: Literal['avg',
                                     'softmax'] = 'avg',
                   keep_special_tokens: bool = False,
+                  training_genes='auto',
                   ) -> dict:
     """
     Embed a tokenized dataset, returning cell-, neighborhood- and gene-level embeddings.
@@ -493,6 +632,14 @@ def embed_dataset(dataset: Dataset,
         them. Requires a dataset tokenized with `include_special_tokens=True`
         (a `ValueError` names the missing columns otherwise). Default `False`
         (padded, as before).
+    training_genes:
+        Genes the model may be given (`terra.tokenizers.training_genes`).
+        'auto' (default): the model folder's ``training_genes.json`` (models
+        trained with a training-gene list; models without one get all
+        genes); a path to a list file; `None` for all genes. The other genes
+        are removed from each stored segment of the rows, whose remaining
+        genes move up (`terra.datasets.gene_filter`), with a warning naming
+        them. Pass the value given to `tokenize_adata`.
 
     Returns
     -----------
@@ -551,6 +698,9 @@ def embed_dataset(dataset: Dataset,
     gene_panel_lookup = model_lookup(
         model_config, model_folder_path, token_dict,
         pad_special_tokens=pad_spc_tokens)
+    # The genes the model is not given (training-gene list)
+    drop_gene_tokens, _ = _training_gene_filter(
+        dataset, model_folder_path, model_config, token_dict, training_genes)
 
     # Initialize dataloader
     loader = _init_inference_loader(
@@ -562,7 +712,8 @@ def embed_dataset(dataset: Dataset,
         pin_memory=pin_memory,
         num_workers=num_workers,
         gene_panel_lookup=gene_panel_lookup,
-        token_dict=token_dict)
+        token_dict=token_dict,
+        drop_gene_tokens=drop_gene_tokens)
 
     # Load model checkpoint
     _, _, target_encoder, _, _, start_epoch, _ = load_checkpoint(
@@ -730,6 +881,7 @@ def harmonize_tokenize_embed_pipeline(
         agg_type: Literal['avg',
                     'softmax'] = 'avg',
         keep_special_tokens: bool = False,
+        training_genes='auto',
         ) -> ad.AnnData:
     """
     Harmonize, tokenize and embed an AnnData object.
@@ -831,6 +983,20 @@ def harmonize_tokenize_embed_pipeline(
         occurrences and `min_cells_per_gene` (with `sample_key`, the same
         genes for every sample), and cells whose panel is unknown or one the
         model was not trained on get all their metatokens padded.
+    training_genes:
+        Genes the model may be given (`terra.tokenizers.training_genes`).
+        'auto' (default): the model folder's ``training_genes.json`` (models
+        trained with a training-gene list); models without one (e.g. the
+        released TERRA-96M / TERRA-112M) get all genes. A path to a list
+        file uses that list; `None` all genes. The other genes of the
+        harmonized data are left out at tokenization (they still count in
+        the normalization), with one warning: "<N> of <M> genes in this
+        dataset were not present in the model's training data and are
+        excluded". The full list is in
+        ``adata.uns['terra_training_genes']`` and, when files are written,
+        in ``<harmonized_adata_save_path stem>_excluded_genes.tsv`` and
+        ``terra_excluded_genes.tsv`` / ``terra_training_genes_report.json``
+        inside `save_dataset_path`.
 
     Returns
     -----------
@@ -840,6 +1006,11 @@ def harmonize_tokenize_embed_pipeline(
         `adata.uns['terra_gene_panel']` records the registry, the matched
         panel and the value the model was fed
         (`terra.tokenizers.gene_panels.gene_panel_record`).
+        `adata.uns['terra_training_genes']` records the training-gene list
+        that was applied and the genes it left out
+        (`terra.tokenizers.training_genes.GeneExclusionReport`), or that
+        the model's list was not applied (`training_genes=None`); outputs of
+        models without a list have no such record.
     """
     if gene_perturb_df is not None:
         raise ValueError(
@@ -899,6 +1070,12 @@ def harmonize_tokenize_embed_pipeline(
     match_gene_panel = gene_panel_registry is not None
     gene_panel_gene_ids = None
     gene_panel_match = None
+    # The model's training genes (resolved once for every sample): the other
+    # genes are left out at tokenization
+    restriction, restriction_reason = resolve_training_genes(
+        training_genes, model_folder_path, model_config)
+    if restriction is None:
+        logger.info(f'Training genes: {restriction_reason}.')
     datasets = []
     if sample_key:
         logger.info(f"Harmonizing AnnData...")
@@ -973,7 +1150,9 @@ def harmonize_tokenize_embed_pipeline(
                 add_neigh_cell_ids=add_neigh_cell_ids,
                 include_special_tokens=include_special_tokens,
                 gene_panel_gene_ids=gene_panel_gene_ids,
-                return_gene_panel_match=match_gene_panel)
+                return_gene_panel_match=match_gene_panel,
+                training_genes=restriction,
+                warn_excluded_genes=False)
             if match_gene_panel:
                 dataset_sample, gene_panel_match = dataset_sample
             datasets.append(dataset_sample)
@@ -1029,9 +1208,35 @@ def harmonize_tokenize_embed_pipeline(
             use_generator=use_generator,
             include_special_tokens=include_special_tokens,
             gene_panel_gene_ids=gene_panel_gene_ids,
-            return_gene_panel_match=match_gene_panel)
+            return_gene_panel_match=match_gene_panel,
+            training_genes=restriction,
+            warn_excluded_genes=False)
         if match_gene_panel:
             dataset, gene_panel_match = dataset
+
+    # The genes the training-gene list left out (of every sample), warned
+    # about once and recorded with the outputs (for a model without a list,
+    # nothing is recorded)
+    gene_report = None
+    if restriction is None:
+        if model_has_training_genes(model_folder_path, model_config):
+            gene_report = GeneExclusionReport.not_applied(
+                restriction_reason, stage='tokenizer')
+    else:
+        with open(Path(model_folder_path) / 'token_dictionary.pkl',
+                  'rb') as file:
+            vocabulary = vocabulary_gene_ids(pickle.load(file))
+        gene_report = GeneExclusionReport.from_adata(adata, restriction,
+                                                     vocabulary)
+        full_list = f"adata.uns['{UNS_KEY}']['excluded_genes']"
+        if gene_report.n_excluded_genes and harmonized_adata_save_path:
+            tsv = Path(harmonized_adata_save_path)
+            tsv = tsv.with_name(f'{tsv.stem}_excluded_genes.tsv')
+            gene_report.write_tsv(tsv)
+            full_list += f' and {tsv}'
+        gene_report.warn(full_list)
+    if gene_report is not None:
+        adata.uns[UNS_KEY] = gene_report.to_uns()
 
     if harmonized_adata_save_path:
         logger.info(f"Saving harmonized data...")
@@ -1043,6 +1248,17 @@ def harmonize_tokenize_embed_pipeline(
         dataset.save_to_disk(
             save_dataset_path,
             num_shards=num_shards)
+        if gene_report is not None and gene_report.applied:
+            # Next to the dataset's files (load_from_disk ignores them)
+            saved_file = gene_report.excluded_genes_file
+            if gene_report.n_excluded_genes:
+                gene_report.write_tsv(
+                    Path(save_dataset_path) / 'terra_excluded_genes.tsv')
+            gene_report.write_json(
+                Path(save_dataset_path) / 'terra_training_genes_report.json')
+            # The record names the file next to the harmonized data first
+            gene_report.excluded_genes_file = (
+                saved_file or gene_report.excluded_genes_file)
         logger.info(f"Saved tokenized data.")
 
     logger.info(f"Embedding tokenized data...")
@@ -1057,12 +1273,16 @@ def harmonize_tokenize_embed_pipeline(
         num_workers=num_workers,
         ignore_spc_tokens=ignore_spc_tokens,
         agg_type=agg_type,
-        keep_special_tokens=keep_special_tokens)
+        keep_special_tokens=keep_special_tokens,
+        # The data were tokenized with the training genes only
+        training_genes=None)
     logger.info(f"Embedded tokenized data.")
 
     # Add embeddings to adata
     for key, values in output_embed.items():
         adata.obsm[key] = values
+    if gene_report is not None:
+        adata.uns[UNS_KEY] = gene_report.to_uns()
 
     # Record the gene panel the model was fed (with a registry)
     if gene_panel_match is not None:
@@ -1092,6 +1312,7 @@ def gene_embed_dataset(dataset: Dataset,
                        description: str='',
                        ignore_spc_tokens: bool = True,
                        keep_special_tokens: bool = False,
+                       training_genes='auto',
                        ) -> tuple | dict | None:
     """
     Compute per-gene embeddings or co-occurrence statistics over a tokenized dataset.
@@ -1146,6 +1367,9 @@ def gene_embed_dataset(dataset: Dataset,
         them. Requires a dataset tokenized with `include_special_tokens=True`
         (a `ValueError` names the missing columns otherwise). Default `False`
         (padded, as before).
+    training_genes:
+        Genes the model may be given, as for `embed_dataset`. Requested genes
+        that the list leaves out get no embedding (a warning names them).
 
     Returns
     -----------
@@ -1224,6 +1448,14 @@ def gene_embed_dataset(dataset: Dataset,
     gene_panel_lookup = model_lookup(
         model_config, model_folder_path, token_dict,
         pad_special_tokens=pad_spc_tokens)
+    # The genes the model is not given (training-gene list); requested
+    # genes among them get no embedding
+    drop_gene_tokens, _ = _training_gene_filter(
+        dataset, model_folder_path, model_config, token_dict, training_genes)
+    cell_gene_ids = _skip_untrained_tokens(
+        cell_gene_ids, drop_gene_tokens, token_dict, 'cell')
+    neighborhood_gene_ids = _skip_untrained_tokens(
+        neighborhood_gene_ids, drop_gene_tokens, token_dict, 'neighborhood')
 
     # Initialize dataloader
     loader = _init_inference_loader(
@@ -1235,7 +1467,8 @@ def gene_embed_dataset(dataset: Dataset,
         pin_memory=pin_memory,
         num_workers=num_workers,
         gene_panel_lookup=gene_panel_lookup,
-        token_dict=token_dict)
+        token_dict=token_dict,
+        drop_gene_tokens=drop_gene_tokens)
 
     # Load model checkpoint
     _, _, target_encoder, _, _, start_epoch, _ = load_checkpoint(
@@ -1530,6 +1763,7 @@ def get_gene_embed(
     pin_memory: bool = False,
     num_workers: int = 12,
     include_spatial_cell_emb: bool = False,
+    training_genes='auto',
 ) -> dict[str, np.ndarray]:
     """
     Retrieve gene embeddings for specified cell and neighborhood gene IDs.
@@ -1558,6 +1792,9 @@ def get_gene_embed(
     include_spatial_cell_emb:
         If `True`, also return gene embeddings for the spatially contextualized
         cell embedding.
+    training_genes:
+        Genes the model may be given, as for `embed_dataset`. Requested genes
+        that the list leaves out get no embedding (a warning names them).
 
     Returns
     -------
@@ -1568,6 +1805,13 @@ def get_gene_embed(
     token_dictionary_file_path = Path(model_folder_path) / 'token_dictionary.pkl'
     with open(token_dictionary_file_path, 'rb') as f:
         token_dict = pickle.load(f)
+
+    # Requested genes outside the model's training genes get no embedding
+    training_genes = _model_training_genes(model_folder_path, training_genes)
+    cell_gene_ensembl_id = _skip_untrained_genes(
+        list(cell_gene_ensembl_id), training_genes, 'cell')
+    neighborhood_gene_ensembl_id = _skip_untrained_genes(
+        list(neighborhood_gene_ensembl_id), training_genes, 'neighborhood')
 
     # A gene listed more than once is embedded (and returned) once
     neighborhood_gene_ids = [
@@ -1591,7 +1835,8 @@ def get_gene_embed(
             return_gene=True,
             compute_cosine_with_list=['neighborhood'],
             include_spatial_cell_emb=include_spatial_cell_emb,
-            description='GETTING GENE EMBEDDINGS'
+            description='GETTING GENE EMBEDDINGS',
+            training_genes=training_genes,
         )
     else:
         all_cell_gene_emb_dict, all_neighborhood_gene_emb_dict = gene_embed_dataset(
@@ -1606,7 +1851,8 @@ def get_gene_embed(
             return_gene=True,
             compute_cosine_with_list=['neighborhood'],
             include_spatial_cell_emb=include_spatial_cell_emb,
-            description='GETTING GENE EMBEDDINGS'
+            description='GETTING GENE EMBEDDINGS',
+            training_genes=training_genes,
         )
     output_gene_embed = {}        
     for gene_id in cell_gene_ids:
@@ -1640,6 +1886,7 @@ def get_average_gene_embed(
     pin_memory: bool = False,
     num_workers: int = 12,
     include_spatial_cell_emb: bool = True,
+    training_genes='auto',
 ) -> dict[str, np.ndarray]:
     """
     Retrieve average gene embeddings for each gene per dataset.
@@ -1667,6 +1914,9 @@ def get_average_gene_embed(
     include_spatial_cell_emb:
         If `True`, also return average gene embeddings for the spatially
         contextualized cell embedding.
+    training_genes:
+        Genes the model may be given, as for `embed_dataset`. Requested genes
+        that the list leaves out get no embedding (a warning names them).
 
     Returns
     -------
@@ -1677,6 +1927,13 @@ def get_average_gene_embed(
     token_dictionary_file_path = Path(model_folder_path) / 'token_dictionary.pkl'
     with open(token_dictionary_file_path, 'rb') as f:
         token_dict = pickle.load(f)
+
+    # Requested genes outside the model's training genes get no embedding
+    training_genes = _model_training_genes(model_folder_path, training_genes)
+    cell_gene_ensembl_id = _skip_untrained_genes(
+        list(cell_gene_ensembl_id), training_genes, 'cell')
+    neighborhood_gene_ensembl_id = _skip_untrained_genes(
+        list(neighborhood_gene_ensembl_id), training_genes, 'neighborhood')
 
     neighborhood_gene_ids = [token_dict[ensg] for ensg in neighborhood_gene_ensembl_id]
     cell_gene_ids         = [token_dict[ensg] for ensg in cell_gene_ensembl_id]
@@ -1694,7 +1951,8 @@ def get_average_gene_embed(
             return_gene_per_data=True,
             compute_cosine_with_list=['neighborhood'],
             include_spatial_cell_emb=include_spatial_cell_emb,
-            description='GETTING AVERAGE GENE EMBEDDINGS'
+            description='GETTING AVERAGE GENE EMBEDDINGS',
+            training_genes=training_genes,
         )
     else:
         all_cell_gene_emb_per_data_dict, all_neighborhood_gene_emb_per_data_dict = gene_embed_dataset(
@@ -1709,7 +1967,8 @@ def get_average_gene_embed(
             return_gene_per_data=True,
             compute_cosine_with_list=['neighborhood'],
             include_spatial_cell_emb=include_spatial_cell_emb,
-            description='GETTING AVERAGE GENE EMBEDDINGS'
+            description='GETTING AVERAGE GENE EMBEDDINGS',
+            training_genes=training_genes,
         )
     cell_gene_emb_features = []
     cell_gene_emb_counts = []
@@ -1777,6 +2036,7 @@ def average_receptor_embedding(
     batch_size: int = 128,
     pin_memory: bool = False,
     num_workers: int = 12,
+    training_genes='auto',
 ) -> dict:
     """
     Compute the average embedding for each gene in cell_gene_ensembl_id based on its co-occurrence with genes in neighborhood_gene_ensembl_id.
@@ -1784,6 +2044,10 @@ def average_receptor_embedding(
     For each gene i in cell_gene_ensembl_id and each gene j in neighborhood_gene_ensembl_id, 
     accumulate the sum and count of gene i's embedding when both i and j co-occur in cell and neighborhood, 
     respectively. Return the sum, count, and average for each (i, j) pair.
+
+    With a training-gene list (`training_genes`, as for `embed_dataset`),
+    requested genes that the list leaves out get no entry (a warning names
+    them).
 
     Returns
     -------
@@ -1802,6 +2066,13 @@ def average_receptor_embedding(
     with open(token_dictionary_file_path, 'rb') as f:
         token_dict = pickle.load(f)
 
+    # Requested genes outside the model's training genes get no entry
+    training_genes = _model_training_genes(model_folder_path, training_genes)
+    cell_gene_ensembl_id = _skip_untrained_genes(
+        list(cell_gene_ensembl_id), training_genes, 'cell')
+    neighborhood_gene_ensembl_id = _skip_untrained_genes(
+        list(neighborhood_gene_ensembl_id), training_genes, 'neighborhood')
+
     neighborhood_gene_ids = [token_dict[ensg] for ensg in neighborhood_gene_ensembl_id]
     cell_gene_ids         = [token_dict[ensg] for ensg in cell_gene_ensembl_id]
     id_to_ensembl = {v: k for k, v in token_dict.items()}
@@ -1817,7 +2088,8 @@ def average_receptor_embedding(
         pin_memory=pin_memory,
         num_workers=num_workers,
         return_receptor_average=True,  # This flag should be handled in gene_embed_dataset
-        description='GETTING AVERAGE RECEPTOR EMBEDDINGS'
+        description='GETTING AVERAGE RECEPTOR EMBEDDINGS',
+        training_genes=training_genes,
     )
 
     # receptor_sum_count is expected to be a dict[(cell_gene_id, neighborhood_gene_id, context)] = (sum, count)

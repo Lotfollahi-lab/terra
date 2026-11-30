@@ -649,6 +649,20 @@ def _config_record(model_config: dict | None) -> dict:
     return record if isinstance(record, dict) else {}
 
 
+def model_has_training_genes(model_folder_path: Path | str | None,
+                             model_config: dict | None) -> bool:
+    """
+    Whether a model has a training-gene list: its folder holds
+    ``training_genes.json``, or its config records one. Outputs record a
+    list that was not applied only for such models, so the outputs of models
+    without a list do not change.
+    """
+    if (model_folder_path is not None
+            and (Path(model_folder_path) / TRAINING_GENES_FILE).is_file()):
+        return True
+    return _config_record(model_config).get('status') == 'written'
+
+
 def resolve_training_genes(training_genes,
                            model_folder_path: Path | str | None,
                            model_config: dict | None,

@@ -29,7 +29,10 @@ from terra.masks.cell_masking import CellMaskCollator
 from terra.tokenizers import cell_tokenizers
 from terra.tokenizers.gene_panels import (RANK_REGISTRY_MESSAGE,
                                           gene_panel_used,
-                                          resolve_model_registry)
+                                          resolve_model_registry,
+                                          vocabulary_gene_ids)
+from terra.tokenizers.training_genes import (GeneExclusionReport,
+                                             resolve_training_genes)
 from terra.utils.embedding import (create_binary_selection_mask,
                                        compute_mean_unmasked_emb,
                                        compute_unmasked_rank_based_weights,
@@ -139,6 +142,8 @@ def tokenize_adata(adata: ad.AnnData,
                    include_special_tokens: bool = False,
                    gene_panel_gene_ids: list[str] | None = None,
                    return_gene_panel_match: bool = False,
+                   training_genes='auto',
+                   warn_excluded_genes: bool = True,
                    ) -> Dataset:
     """
     Tokenize an AnnData object based on the parameters in the model config and
@@ -183,6 +188,20 @@ def tokenize_adata(adata: ad.AnnData,
     return_gene_panel_match:
         If `True`, also return the panel match (`gene_panels.PanelMatch`, or
         `None` if no registry set the gene_panel value).
+    training_genes:
+        Genes the model may be given (`terra.tokenizers.training_genes`).
+        'auto' (default): the model folder's ``training_genes.json`` (models
+        trained with a training-gene list); models without one (e.g. the
+        released TERRA-96M / TERRA-112M) get all genes. A path to a list
+        file (JSON or one Ensembl id per line) uses that list; `None` all
+        genes. Genes of `adata` not in the list are left out at tokenization
+        (after normalization, like genes outside the vocabulary), with a
+        warning: "<N> of <M> genes in this dataset were not present in the
+        model's training data and are excluded". `excluded_training_genes`
+        returns the full list.
+    warn_excluded_genes:
+        Warn about the left-out genes (default); the pipeline warns once for
+        all samples instead.
 
     Returns
     -----------
@@ -236,6 +255,22 @@ def tokenize_adata(adata: ad.AnnData,
     logger.info('STEP 2: TOKENIZING ANNDATA OBJECT...')
     # Tokenize adata
     tokenizer_kwargs = {}
+    # The genes the model may be given (its training genes, if it has a
+    # list): the others are left out at tokenization
+    restriction, reason = resolve_training_genes(
+        training_genes, model_folder_path, model_config)
+    if restriction is None:
+        logger.info(f'Training genes: {reason}.')
+    else:
+        with open(token_dictionary_file_path, 'rb') as file:
+            vocabulary = vocabulary_gene_ids(pickle.load(file))
+        report = GeneExclusionReport.from_adata(adata, restriction,
+                                                vocabulary)
+        if warn_excluded_genes:
+            report.warn(
+                'the INFO log, or terra.tokenizers.training_genes.'
+                'excluded_training_genes(adata, model_folder_path)')
+        tokenizer_kwargs['restrict_to_genes'] = restriction.genes
     if include_special_tokens:
         # Read only the special tokens the model uses, so that e.g. an
         # assay-only model can keep its assay token on a new batch

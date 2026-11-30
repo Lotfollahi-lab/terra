@@ -23,7 +23,16 @@ on the gene alone) this gives the model input of a tokenization with the
 kept genes only, except in read segments whose stored segment was full and
 kept fewer entries than the model reads: their input is a prefix of it (the
 same genes, order and values, missing the kept genes the cell ranks beyond
-the stored segment). `scan_dataset` counts these segments ('short').
+the stored segment). `scan_dataset` counts these segments ('short'); a
+neighbour segment among them that keeps no gene at all is skipped as an
+empty neighbour, so the later neighbours of the row move up.
+
+Other settings: without `stable_rank_ties` (numpy's unstable sort, e.g. the
+released models), the stored order of tied genes is kept, which a new
+tokenization may order differently; on the dense ranking path, padding
+between genes stays where it is; without `pad_empty_neighbors`, a neighbour
+left without genes keeps its (empty) segment, which a new tokenization
+would drop, lengthening the other segments.
 
 `drop` is a numpy bool lookup table over the token ids (`True` for a dropped
 gene, `TrainingGenes.untrained_token_lut`); padding (0) is never dropped.

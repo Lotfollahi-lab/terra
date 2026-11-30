@@ -20,6 +20,7 @@ from terra.utils.helper import (init_model_from_config, load_checkpoint,
                                 log_inference_time,
                                 resolve_special_token_padding, sync_cuda)
 from .embed import (_encoder_backbone, _init_inference_loader,
+                    _training_gene_filter,
                     _set_cell_only_seq_len)
 
 
@@ -135,6 +136,7 @@ def infer_token_distance(
     device: str | None = None,
     ignore_spc_tokens: bool = True,
     keep_special_tokens: bool = False,
+    training_genes='auto',
 ) -> dict:
     """
     Compare token-embedding point clouds between aligned original and perturbed
@@ -175,6 +177,9 @@ def infer_token_distance(
         If `True`, keep the special tokens (metatokens) instead of padding
         them, as in ``embed_dataset``. Requires datasets tokenized with
         `include_special_tokens=True`. Default `False` (padded, as before).
+    training_genes:
+        Genes the model may be given, as for ``embed_dataset``; the same
+        genes are left out of both datasets.
 
     Returns
     -----------
@@ -249,6 +254,11 @@ def infer_token_distance(
     gene_panel_lookup = model_lookup(
         model_config, model_folder_path, token_dict,
         pad_special_tokens=pad_spc_tokens)
+    # The genes the model is not given (training-gene list): one table for
+    # both datasets, whose genes are those of the original data
+    drop_gene_tokens, _ = _training_gene_filter(
+        dataset_original, model_folder_path, model_config, token_dict,
+        training_genes)
     loader_original = _init_inference_loader(
         dataset=dataset_original,
         model_config=model_config,
@@ -259,6 +269,7 @@ def infer_token_distance(
         num_workers=num_workers,
         gene_panel_lookup=gene_panel_lookup,
         token_dict=token_dict,
+        drop_gene_tokens=drop_gene_tokens,
     )
     loader_perturbed = _init_inference_loader(
         dataset=dataset_perturbed,
@@ -270,6 +281,7 @@ def infer_token_distance(
         num_workers=num_workers,
         gene_panel_lookup=gene_panel_lookup,
         token_dict=token_dict,
+        drop_gene_tokens=drop_gene_tokens,
     )
 
     _, _, target_encoder, _, _, _, _ = load_checkpoint(

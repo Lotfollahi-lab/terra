@@ -31,6 +31,7 @@ from terra.masks.block_masking  import BlockMaskCollator
 from terra.masks.cell_masking import CellMaskCollator
 from terra.tokenizers import cell_tokenizers
 from terra.tokenizers.gene_panels import model_lookup
+from terra.tokenizers.training_genes import UNS_KEY, model_has_training_genes
 from terra.utils.embedding import (create_binary_selection_mask,
                                        compute_mean_unmasked_emb,
                                        compute_unmasked_rank_based_weights,
@@ -43,6 +44,7 @@ from terra.utils.logging import CSVLogger
 from .embed import (_check_special_token_columns, _encoder_backbone,
                     _excluded_gene_tokens,
                     _restrict_special_attention, _set_cell_only_seq_len,
+                    _skip_untrained_tokens, _training_gene_filter,
                     _truncation_settings)
 from typing import Dict, List
 
@@ -81,6 +83,7 @@ def infer(args: dict,
           ignore_spc_tokens: bool = True,
           debug: bool = False,
           keep_special_tokens: bool = False,
+          training_genes='auto',
           ) -> ad.AnnData:
     """
     Use a trained model for inference, returning cell, neighborhood and optionally gene embeddings.
@@ -159,11 +162,26 @@ def infer(args: dict,
         them. Requires a dataset tokenized with `include_special_tokens=True`
         (a `ValueError` names the missing columns otherwise). Default `False`
         (padded, as before).
+    training_genes:
+        Genes the model may be given (`terra.tokenizers.training_genes`).
+        'auto' (default): the run folder's ``training_genes.json`` (runs
+        trained with a training-gene list), else the path `args` records;
+        runs without a list get all genes. A path to a list file uses that
+        list; `None` all genes. The other genes are removed from each stored
+        segment of the rows, whose remaining genes move up (a corpus stored
+        with more genes per segment than the model reads refills the
+        segment, `terra.datasets.gene_filter`), with a warning naming them.
+        Requested gene embeddings of left-out genes are skipped.
 
     Returns
     -----------
     adata : anndata.AnnData
         An AnnData object with the stored embeddings and labels.
+        ``adata.uns['terra_training_genes']`` records the training-gene list
+        that was applied and the genes it left out
+        (`terra.tokenizers.training_genes.GeneExclusionReport`), or that the
+        run's list was not applied (`training_genes=None`); runs without a
+        list get no such record.
     """
     if agg_type not in ('avg', 'weighted_avg'):
         raise ValueError(
@@ -364,6 +382,15 @@ def infer(args: dict,
         check_model_special_values(
             {**args, 'meta': {**args['meta'], 'api_version': api_version}},
             token_dict, dataset, gene_panel_lookup)
+    # The genes the model is not given (the run's training-gene list);
+    # requested gene embeddings of these genes are skipped
+    drop_gene_tokens, gene_report = _training_gene_filter(
+        dataset, load_folder_path, args, token_dict, training_genes,
+        full_list=f"adata.uns['{UNS_KEY}']['excluded_genes']")
+    cell_gene_ids = _skip_untrained_tokens(
+        cell_gene_ids, drop_gene_tokens, token_dict, 'cell')
+    neighborhood_gene_ids = _skip_untrained_tokens(
+        neighborhood_gene_ids, drop_gene_tokens, token_dict, 'neighborhood')
 
     # Initialize mask collator
     if block_masking:
@@ -434,7 +461,8 @@ def infer(args: dict,
         pad_special_tokens=pad_spc_tokens,
         truncate_neighbors=truncate_neighbors,
         tokenized_seq_len_cell=tokenized_seq_len_cell,
-        gene_panel_lookup=gene_panel_lookup)
+        gene_panel_lookup=gene_panel_lookup,
+        drop_gene_tokens=drop_gene_tokens)
 
     loader, _ = init_dataloader_and_sampler(
         cell_dataset=cell_dataset,
@@ -900,5 +928,11 @@ def infer(args: dict,
     # --- End: store gene marker score in obsm ---
     if return_distance:
        adata.obsm['emd_dist'] = np.concatenate(emd_list, axis=0)
+
+    # The training-gene list applied (or the run's list not applied); runs
+    # without a list get no record
+    if gene_report.applied or model_has_training_genes(load_folder_path,
+                                                       args):
+        adata.uns[UNS_KEY] = gene_report.to_uns()
 
     return adata
