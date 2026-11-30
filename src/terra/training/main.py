@@ -6,6 +6,7 @@ import logging
 #import torch.multiprocessing as mp
 import torch.distributed as dist
 from terra.training import train
+from terra.datasets.prefetch import logger as prefetch_logger
 from terra.datasets.utils import prepare_dataset
 from terra.utils.config import create_params_from_YAML_wandb_config
 import wandb
@@ -177,6 +178,12 @@ def main():
 
     dist.barrier()
     setup_for_distributed(LOCAL_RANK == 0)
+    # Every rank runs the start-up passes over the data (prepare_dataset,
+    # the cell datasets). Their progress is logged by the first rank of each
+    # node only (the ranks of a node read the same pages through its page
+    # cache); the other ranks log the warnings of these passes
+    if LOCAL_RANK > 0:
+        prefetch_logger.setLevel(logging.WARNING)
 
     train_dataset, _, _ = prepare_dataset(params, train_mode=True)
     train(params,

@@ -128,3 +128,43 @@ def test_main_refuses_to_resume_without_a_run_folder(launcher_env,
     monkeypatch.setattr(sys, 'argv', ['main.py'])
     with pytest.raises(ValueError, match='state.folder_path'):
         main.main()
+
+
+class _PrepareDatasetCalled(Exception):
+    pass
+
+
+@pytest.mark.parametrize('local_rank', [0, 1])
+def test_start_up_passes_log_their_progress_on_the_first_rank_of_a_node(
+        launcher_env, monkeypatch, caplog, local_rank):
+    # Every rank runs the start-up passes over the data, which log their
+    # progress at INFO (terra.datasets.prefetch): only the first rank of each
+    # node does, the other ranks log their warnings
+    import logging
+
+    from terra.datasets import prefetch
+    caplog.set_level(logging.INFO)   # as main.py configures logging
+    main = launcher_env(LOCAL_RANK=str(local_rank), RANK=str(8 + local_rank),
+                        WORLD_SIZE='16')
+    monkeypatch.setenv('MASTER_ADDR', 'localhost')
+    monkeypatch.setenv('MASTER_PORT', '29500')
+    monkeypatch.setattr(main, 'create_params_from_YAML_wandb_config',
+                        lambda *args: {})
+    monkeypatch.setattr(sys, 'argv', ['main.py'])
+    monkeypatch.setattr(torch.cuda, 'set_device', lambda device: None)
+    monkeypatch.setattr(main, 'dist', types.SimpleNamespace(
+        init_process_group=lambda **kwargs: None, barrier=lambda: None))
+    monkeypatch.setattr(main, 'setup_for_distributed', lambda is_master: None)
+    levels = []
+
+    def prepare_dataset(params, train_mode=False):
+        levels.append(prefetch.logger.getEffectiveLevel())
+        raise _PrepareDatasetCalled
+    monkeypatch.setattr(main, 'prepare_dataset', prepare_dataset)
+    level = prefetch.logger.level
+    try:
+        with pytest.raises(_PrepareDatasetCalled):
+            main.main()
+    finally:
+        prefetch.logger.setLevel(level)
+    assert levels == [logging.INFO if local_rank == 0 else logging.WARNING]
