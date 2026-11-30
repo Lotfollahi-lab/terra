@@ -122,9 +122,11 @@ class CellBaseDataset(Dataset):
             checked when it is built (`GenePanelLookup.check`, whose summary
             is kept as `gene_panel_summary`). Rows that get no panel the
             model was trained on (value 0, at inference) have all their
-            metatokens padded, as `pad_special_tokens` pads them, when
-            'gene_panel' is one of `special_tokens` and they are kept.
-            `None` (default) reads the stored values.
+            metatokens padded when 'gene_panel' is one of `special_tokens`
+            and they are kept: in the state the mask collator gives padded
+            metatokens in training (tokens, values, segments and positions
+            0), with their metadata 0 as with `pad_special_tokens`. `None`
+            (default) reads the stored values.
         """
         if gt_type not in ['rank', 'counts', 'combined']:
             raise ValueError(f'Invalid "gt_type": {gt_type}.')

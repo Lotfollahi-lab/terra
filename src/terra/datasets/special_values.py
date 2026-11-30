@@ -738,7 +738,7 @@ class GenePanelLookup:
                 f"{'; '.join(reasons)}. The model never saw an unknown gene "
                 "panel next to kept metatokens, but all metatokens padded "
                 "together is the state training gives them when it pads "
-                "metatokens (mask.special_token_pad_ratio).",
+                "metatokens (mask.special_token_pad_ratio > 0).",
                 UserWarning, stacklevel=2)
         else:
             if unknown_legacy:
