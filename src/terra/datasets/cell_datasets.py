@@ -12,6 +12,7 @@ from .compact import (check_n_nonzero_tokens, data_segment_length,
                       expand_compact_item, is_compact,
                       layout_n_nonzero_tokens)
 from .gene_filter import drop_tokens_compact, drop_tokens_padded
+from .panel_subsampling import PanelSubsampler
 
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,7 @@ class CellBaseDataset(Dataset):
                  tokenized_seq_len_cell: int | None = None,
                  gene_panel_lookup=None,
                  drop_gene_tokens: np.ndarray | Callable | None = None,
+                 panel_subsampler: PanelSubsampler | None = None,
                  ):
         """
         Torch CellBaseDataset class.
@@ -152,7 +154,32 @@ class CellBaseDataset(Dataset):
             lengths the length-grouped sampler uses still count the
             left-out genes (upper bounds of the lengths read). `None`
             (default) reads the rows as stored.
+        panel_subsampler:
+            Gene-panel subsampling of training rows
+            (`terra.datasets.panel_subsampling.PanelSubsampler`): in each
+            epoch, a random share of the rows is read with a random subset of
+            its genes, the same in the cell and its neighbours, removed from
+            each stored segment before the layout cut as with
+            `drop_gene_tokens` (compact rows are refilled from their stored
+            genes). The draws depend on the subsampler's seed, the dataset's
+            `epoch` (`set_epoch`, before each epoch's DataLoader iterator is
+            made, so that its workers copy it) and the row's index only. Items
+            get a 'panel_subsample_stats' vector (the subsampler's `STATS`,
+            the epoch among them), and `sampler_lengths` gives the
+            length-grouped sampler each epoch's expected lengths. Training
+            only, never for inference or evaluation; cell-graph datasets
+            only, and not with `drop_gene_tokens` or a `sampling_strategy`.
+            `None` (default) reads the rows as stored.
         """
+        if panel_subsampler is not None:
+            if drop_gene_tokens is not None:
+                raise ValueError(
+                    'panel_subsampler (training) and drop_gene_tokens '
+                    '(inference) cannot be combined.')
+            if sampling_strategy is not None:
+                raise ValueError(
+                    'panel_subsampler cannot be combined with the sampling '
+                    f"strategy '{sampling_strategy}'.")
         if gt_type not in ['rank', 'counts', 'combined']:
             raise ValueError(f'Invalid "gt_type": {gt_type}.')
         # 'polar' and 'alibi' both consume the same per-cell rel_x /
@@ -298,6 +325,11 @@ class CellBaseDataset(Dataset):
         else:
             self.drop_gene_tokens = np.asarray(drop_gene_tokens, dtype=bool)
 
+        # Gene-panel subsampling of training rows (None: off) and the epoch
+        # its draws are made for (set_epoch)
+        self.panel_subsampler = panel_subsampler
+        self.epoch = 0
+
         # Gene panel registry: the stored gene_panel values are replaced by
         # the registry's panel values in __getitem__. Rows that get no
         # panel the model was trained on (inference) have all their
@@ -322,6 +354,46 @@ class CellBaseDataset(Dataset):
 
     def __len__(self) -> int:
         return self.len
+
+    def set_epoch(self, epoch: int) -> None:
+        """
+        The epoch of the gene-panel subsampling draws (`panel_subsampler`).
+        DataLoader workers copy the dataset when the loader's iterator is
+        made, so call it before each epoch's iterator (with the sampler's
+        `set_epoch`).
+        """
+        self.epoch = int(epoch)
+
+    def sampler_lengths(self, epoch: int) -> np.ndarray | None:
+        """
+        The lengths the length-grouped sampler sorts the rows of `epoch` by
+        under gene-panel subsampling: each row's expected subsampled length
+        (`PanelSubsampler.sampler_lengths` of `n_nz_tokens`, int32), or
+        `None` without a subsampler (the sampler then sorts by
+        `n_nz_tokens`).
+        """
+        if self.panel_subsampler is None:
+            return None
+        # Zero-copy for a numpy array or an array.array of lengths; nothing is
+        # kept, so the workers the dataset is sent to get nothing large
+        return self.panel_subsampler.sampler_lengths(
+            np.asarray(self.n_nz_tokens), epoch)
+
+    def _subsample_panel(self, index: int, item: dict
+                         ) -> tuple[dict, np.ndarray | None]:
+        """
+        Gene-panel subsampling of the stored row `index` (`item`), before
+        compact rows are expanded and before the layout cut: the row and its
+        statistics, or the row unchanged and `None` without a subsampler.
+        """
+        if self.panel_subsampler is None:
+            return item, None
+        return self.panel_subsampler.apply(
+            item, int(index), self.epoch, compact=self.compact,
+            stride=self.tokenized_seq_len_cell,
+            seq_len_cell=self.seq_len_cell,
+            n_read=(int(self.n_segments) if self.truncate_neighbors
+                    else None))
 
     def _row_drop(self, index: int, item: dict) -> np.ndarray | None:
         """
@@ -709,6 +781,9 @@ class CellGraphDataset(CellBaseDataset):
         # Retrieve Hugging Face item once
         index = item
         item = self.dataset[index]
+        # Gene-panel subsampling of a training row (panel_subsampler), before
+        # the layout cut: each stored segment loses the row's dropped genes
+        item, panel_stats = self._subsample_panel(index, item)
         # The genes to leave out of this row (drop_gene_tokens), if any
         drop = self._row_drop(index, item)
         if self.compact:
@@ -957,6 +1032,10 @@ class CellGraphDataset(CellBaseDataset):
         # scalar fields independent of self.special_tokens.
         item_dict = self._attach_metadata(item=item, item_dict=item_dict)
 
+        if panel_stats is not None:
+            # Not a `_value` key: no metadata or correction code reads it
+            item_dict['panel_subsample_stats'] = torch.from_numpy(panel_stats)
+
         return item_dict
 
 
@@ -987,6 +1066,10 @@ class CellNeighborhoodDataset(CellBaseDataset):
             raise ValueError(
                 'The compact storage format is only written for cell-graph '
                 'datasets (CellGraphTokenizer).')
+        if base_dataset_kwargs.get('panel_subsampler') is not None:
+            raise ValueError(
+                'Gene-panel subsampling (panel_subsampler) is only '
+                'implemented for cell-graph datasets (CellGraphTokenizer).')
         super().__init__(**base_dataset_kwargs)
 
     def _get_segment_seq(self,

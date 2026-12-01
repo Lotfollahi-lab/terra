@@ -105,7 +105,8 @@ class CustomDistributedLengthGroupedSampler(DistributedSampler):
 
         indices = self._length_grouped_order(
             generator=g,
-            mega_batch_mult_max=self.mega_batch_mult_max)
+            mega_batch_mult_max=self.mega_batch_mult_max,
+            lengths=self._epoch_lengths())
 
         if isinstance(indices, np.ndarray):
             # The same steps on the array: only this rank's indices become
@@ -136,6 +137,33 @@ class CustomDistributedLengthGroupedSampler(DistributedSampler):
 
         return iter(indices)
 
+    def _epoch_lengths(self) -> np.ndarray | None:
+        """
+        The lengths to sort this epoch's rows by when they differ from
+        `self.lengths`: under gene-panel subsampling, the rows' expected
+        subsampled lengths (`CellBaseDataset.sampler_lengths`); `None`
+        otherwise (`self.lengths` are sorted).
+        """
+        lengths_of = getattr(self.cell_dataset, 'sampler_lengths', None)
+        lengths = lengths_of(self.epoch) if lengths_of is not None else None
+        if lengths is None:
+            return None
+        dataset_epoch = getattr(self.cell_dataset, 'epoch', self.epoch)
+        if dataset_epoch != self.epoch:
+            raise RuntimeError(
+                f'Gene-panel subsampling: the cell dataset is at epoch '
+                f'{dataset_epoch}, the sampler at epoch {self.epoch}; call '
+                'cell_dataset.set_epoch(epoch) with sampler.set_epoch(epoch), '
+                "before the epoch's DataLoader iterator is made.")
+        if self.rank == 0:
+            total = int(np.asarray(self.lengths).sum(dtype=np.int64))
+            kept = int(np.asarray(lengths).sum(dtype=np.int64))
+            logger.info(
+                f'Gene-panel subsampling, epoch {self.epoch}: the sampler '
+                f'keys keep {kept / max(total, 1):.3f} of the read gene '
+                'tokens.')
+        return lengths
+
     def _get_length_grouped_indices(self,
                                     mega_batch_mult: int | None = None,
                                     generator: torch.Generator | None = None,
@@ -162,12 +190,23 @@ class CustomDistributedLengthGroupedSampler(DistributedSampler):
                               mega_batch_mult: int | None = None,
                               generator: torch.Generator | None = None,
                               mega_batch_mult_max: int = 1000,
+                              lengths: np.ndarray | None = None,
                               ) -> np.ndarray | list[int]:
         """
         `_get_length_grouped_indices`, as an int64 array for integer
         lengths (sorted with numpy, `_sorted_megabatches`), else as a list
-        (sorted in Python).
+        (sorted in Python). `lengths` (a 1-D integer array with one entry per
+        row) replaces `self.lengths` as the sort keys of this order; the
+        permutation and the megabatches are the same.
         """
+        if lengths is not None:
+            lengths = np.asarray(lengths)
+            if (lengths.ndim != 1 or lengths.dtype.kind not in 'iu'
+                    or len(lengths) != len(self.lengths)):
+                raise ValueError(
+                    'The sort keys of an epoch must be a 1-D integer array '
+                    f'of {len(self.lengths)} entries, got dtype '
+                    f'{lengths.dtype} and shape {lengths.shape}.')
         #t0 = time.perf_counter()
 
         if mega_batch_mult is None:
@@ -184,7 +223,8 @@ class CustomDistributedLengthGroupedSampler(DistributedSampler):
         # sampler will set the random seed for torch.
         indices = torch.randperm(len(self.lengths), generator=generator)
         megabatch_size = mega_batch_mult * self.batch_size
-        lengths = self._integer_lengths()
+        if lengths is None:
+            lengths = self._integer_lengths()
         if lengths is not None and len(lengths):
             return _sorted_megabatches(indices.numpy(), lengths,
                                        megabatch_size)
