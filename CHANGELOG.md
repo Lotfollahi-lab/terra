@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning][].
 
 ### Added
 
+-   Gene-panel subsampling in pretraining (opt-in, `data.panel_subsample`):
+    training rows are read, with a set probability, with a random subset of
+    their genes shared by a cell and its neighbours, so that models learn from
+    the same cells on different gene panels. Runs are reproducible and resume
+    exactly; inference and evaluation always read full panels, and training
+    without the option is unchanged.
 -   Training-gene lists (`terra.tokenizers.training_genes`): `train()` writes
     the genes expressed in the training cells (from the train-only norm
     factors and their record) into the run folder as `training_genes.json`

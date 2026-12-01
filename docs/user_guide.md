@@ -251,6 +251,63 @@ all genes unless a list file is passed (`training_genes=<path>`: a
 without a gene of the model, or one that leaves out every gene of the data,
 is refused); `training_genes=None` turns a model's list off.
 
+### Gene-panel subsampling in pretraining
+
+Pretraining can show the model the same cells with different gene panels.
+With `data.panel_subsample: true`, each training row (a cell and its
+neighbours) is read, with probability `panel_subsample_prob`, with a random
+subset of its genes, so that the model does not rely on the exact gene sets
+of the training sections and smaller panels of familiar tissues are in its
+training distribution. The option is off by default, and training without it
+is unchanged.
+
+```yaml
+data:
+  panel_subsample: true
+  panel_subsample_prob: 0.5            # share of the rows subsampled per epoch
+  panel_subsample_min_ratio: 0.25      # keep ratio r ~ U(min_ratio, max_ratio)
+  panel_subsample_max_ratio: 1.0
+  panel_subsample_min_index_genes: 10  # floor for the index cell
+```
+
+- **Rule.** A subsampled row draws a keep ratio r and keeps each gene with
+  probability r. The decision is made per gene, so the cell and its
+  neighbours lose the same genes, as the cells of a section share their
+  panel. Each stored segment loses the dropped genes and is refilled from its
+  stored genes before the model's layout cut. For the corpus settings this is
+  the input of a tokenization with the kept genes only, except for cells with
+  more genes than a stored segment holds (5K-panel cells with more than 512
+  genes): their segments can keep fewer genes than such a tokenization would
+  read, with the same genes, order and values.
+- **Floor.** The index cell keeps at least min(`panel_subsample_min_index_genes`,
+  its genes) genes: the row's threshold is raised just enough, so the row
+  stays a random sub-panel. Without it, an emptied index cell stops training
+  on a NaN loss in batches reduced to the index cells (`mask.sample_segments`).
+- **Randomness.** The draws are a hash of the run's `seed`, the epoch, the
+  row's position in the training split and the gene. They do not depend on
+  the DataLoader workers, ranks or order, differ from epoch to epoch and are
+  repeated by a resumed run. `params.yaml` records the keys and the version
+  of the draws (`panel_subsample_rng`); a run resumed with other keys, or with
+  the option switched on or off, is refused.
+- **Sampler.** The length-grouped sampler sorts each epoch by the expected
+  subsampled lengths, so that the trimmed masks of a batch keep most gene
+  tokens.
+- **Not supported with** the `gene_panel` metatoken or a correction mechanism
+  reading `gene_panel_value` (a subsampled row would carry the value of its
+  full panel), `data.sampling_strategy`, the `cell_neigh` tokenizer and
+  persistent DataLoader workers.
+- **Scope and cost.** Training rows only: inference, embedding, fine-tuning
+  and evaluation always read full panels, so evaluations stay comparable
+  across models. Loading costs about 10-20% more CPU time per item; GPU
+  memory does not grow, and GPU time stays about the same. wandb logs
+  `panel_subsample/*` statistics (the share of rows subsampled, keep
+  fractions, the floor, genes read and the token use of the masks).
+- **Limits.** Random sub-panels expose the model to smaller panels. They do
+  not reproduce the lower per-gene sensitivity of large panels, genes that a
+  panel lacks or curated marker panels, and they add no explicit invariance
+  between panels; judge the option on real panel changes, not only on random
+  gene subsets.
+
 ## In-silico perturbation
 
 `perturb_dataset` edits the gene tokens of a tokenized `dataset`; re-embedding the

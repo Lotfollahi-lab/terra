@@ -159,3 +159,17 @@ the inference entry points read it from the model folder
     excluded_training_genes
     GeneExclusionReport
 ```
+
+Gene-panel subsampling is a pretraining option (`data.panel_subsample`, see
+the user guide): `train()` builds the subsampler from the model config and
+gives it to the training cell datasets only, so inference reads full panels.
+
+```{eval-rst}
+.. currentmodule:: terra.datasets.panel_subsampling
+
+.. autosummary::
+    :toctree: generated
+
+    PanelSubsampler
+    panel_subsampler_from_config
+```
