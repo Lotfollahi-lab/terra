@@ -190,10 +190,15 @@ panels whose gene sets overlap almost completely (Jaccard index of at least
   folder. New data get the panel their genes match (in
   `harmonize_tokenize_embed_pipeline`, the genes before harmonization filters
   them; the match is recorded in `adata.uns['terra_gene_panel']`). Cells whose
-  panel is unknown, or one the model was not trained on, get all their
-  metatokens padded, with a warning: this is how training presents padded
-  metatokens, whereas an unknown panel next to kept metatokens never occurs in
-  training.
+  panel is unknown (also when their batch has a panel in the registry), or one
+  the model was not trained on, get all their metatokens padded, with a
+  warning: this is how training presents padded metatokens
+  (`mask.special_token_pad_ratio` > 0), whereas an unknown panel next to kept
+  metatokens never occurs in training; for a model trained with ratio 0 these
+  cells are out of its training distribution, as with padded metatokens. A
+  dataset tokenized with a registry records it (in its dataset info, which
+  `save_to_disk` keeps), and a model trained with another registry refuses
+  it.
 - Models trained without a registry, such as TERRA-96M and TERRA-112M, are run
   as before.
 

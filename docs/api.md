@@ -116,7 +116,8 @@ the model inputs equal those of the padded format.
 
 Gene panel registries key the gene_panel metatoken by panel identity (see
 the user guide); training reads one with `data.gene_panel_registry_path`, and
-inference uses the copy in the model folder.
+inference uses the copy in the model folder. A tokenized dataset records the
+registry of its stored values (`dataset_gene_panel_registry`).
 
 ```{eval-rst}
 .. currentmodule:: terra.tokenizers.gene_panels
@@ -127,4 +128,14 @@ inference uses the copy in the model folder.
     GenePanelRegistry
     build_registry
     write_registry
+```
+
+```{eval-rst}
+.. currentmodule:: terra.datasets.special_values
+
+.. autosummary::
+    :toctree: generated
+
+    dataset_gene_panel_registry
+    GenePanelLookup
 ```

@@ -25,11 +25,15 @@ value outside its table. ``GenePanelLookup`` replaces the stored
 ``gene_panel_value`` of a row by the value of its batch's panel in a gene
 panel registry (``terra.tokenizers.gene_panels``), so that a corpus tokenized
 with the legacy size rule is read with the registry's panel values without
-re-tokenizing it.
+re-tokenizing it. Data tokenized with a registry record it (the tokenizer
+record of their folder, or their dataset info, ``record_dataset_registry``):
+their values are kept, a row whose genes matched no panel stays 0, and data
+of another registry are refused (``dataset_gene_panel_registry``).
 """
 
 from __future__ import annotations
 
+import copy
 import logging
 import warnings
 from collections import defaultdict
@@ -49,6 +53,9 @@ API_V1_EXTRA_ROWS = 105
 GROUP_ROWS = 1 << 24
 # Batches named in a message
 _MAX_LISTED = 20
+# Line of `dataset.info.description` naming the gene panel registry of the
+# stored gene_panel values (`record_dataset_registry`)
+REGISTRY_INFO_KEY = 'terra_gene_panel_registry_sha256'
 
 RANK_REGISTRY_MESSAGE = (
     "A gene panel registry cannot be used with gt_type 'rank': rank models "
@@ -404,25 +411,102 @@ def check_gene_panel_label_range(readers, base: int, n_panels: int) -> None:
             f"offsets to {base} and n_classes to {n_panels}.")
 
 
+def record_dataset_registry(dataset, registry_sha256: str):
+    """
+    Record in a tokenized dataset that its stored gene_panel values are the
+    panel values of the gene panel registry `registry_sha256`: a line
+    ``terra_gene_panel_registry_sha256: <sha256>`` in
+    ``dataset.info.description``, which the tokenizers write for every
+    dataset they create with a registry (also in memory, e.g.
+    ``tokenize_adata``). The dataset info travels with the dataset
+    (selections, ``map``, ``concatenate_datasets``, ``save_to_disk`` /
+    ``load_from_disk``), so datasets without a tokenizer record of their
+    folder (``terra_tokenizer_params.json``) carry it too. Returns the
+    dataset (changed in place).
+    """
+    info = dataset.info
+    lines = [line for line in (info.description or '').splitlines()
+             if not line.startswith(f'{REGISTRY_INFO_KEY}:')]
+    lines.append(f'{REGISTRY_INFO_KEY}: {registry_sha256}')
+    info.description = '\n'.join(lines)
+    return dataset
+
+
+def _info_registries(dataset) -> set:
+    """The registries that ``dataset.info.description`` records."""
+    try:
+        description = dataset.info.description or ''
+    except AttributeError:
+        return set()
+    return {line.split(':', 1)[1].strip()
+            for line in str(description).splitlines()
+            if line.startswith(f'{REGISTRY_INFO_KEY}:')}
+
+
+def dataset_gene_panel_registry(dataset) -> tuple[str | None, str | None]:
+    """
+    How the stored gene_panel values of a tokenized dataset were set.
+
+    Returns
+    ----------
+    stored_with, registry_sha256:
+        ('registry', sha256) for data tokenized with a gene panel registry
+        (named by the tokenizer record of the dataset's folder,
+        ``terra_tokenizer_params.json``, or by the dataset info,
+        `record_dataset_registry`); ('legacy', None) for a dataset whose
+        folder record names no registry (the legacy size rule, or no
+        gene_panel metatoken: 0); (None, None) for a dataset without any
+        record (e.g. tokenized in memory without a registry, or before
+        TERRA recorded registries).
+
+    Raises
+    ----------
+    ValueError:
+        If the records name more than one registry (e.g. datasets tokenized
+        with different registries were concatenated).
+    """
+    from .compact import _folder_record
+    folder = _folder_record(dataset)
+    recorded = set(_info_registries(dataset))
+    if folder is not None and folder.get('gene_panel_registry_sha256'):
+        recorded.add(str(folder['gene_panel_registry_sha256']))
+    if len(recorded) > 1:
+        raise ValueError(
+            "The dataset records several gene panel registries "
+            f"({', '.join(sorted(sha[:12] for sha in recorded))}), e.g. "
+            "datasets tokenized with different registries were "
+            "concatenated: their stored gene_panel values mean different "
+            "panels. Tokenize all of them with one registry.")
+    if recorded:
+        return 'registry', recorded.pop()
+    if folder is not None:
+        return 'legacy', None
+    return None, None
+
+
+def _registry_mismatch(recorded: str, registry_sha256: str | None) -> str:
+    return ("The dataset was tokenized with gene panel registry "
+            f"{recorded[:12]}, but is read "
+            + (f"with registry {registry_sha256[:12]}" if registry_sha256
+               else "without a registry")
+            + ": its stored gene_panel values are that registry's panel "
+            "values. Set data.gene_panel_registry_path to that registry (a "
+            "model reads data with the registry it was trained with: "
+            "tokenize the data for that model).")
+
+
 def check_dataset_registry(dataset, registry_sha256: str | None) -> None:
     """
-    Raise when the tokenizer record of a dataset saved to disk names a gene
+    Raise when the record of a tokenized dataset (its folder's tokenizer
+    record or its dataset info, `dataset_gene_panel_registry`) names a gene
     panel registry other than `registry_sha256` (`None`: the dataset is read
     without a registry). Its stored panel values then belong to that
     registry. Datasets without a record, or tokenized without a registry,
     are not checked.
     """
-    from .compact import _folder_record
-    recorded = (_folder_record(dataset) or {}).get(
-        'gene_panel_registry_sha256')
+    _, recorded = dataset_gene_panel_registry(dataset)
     if recorded is not None and recorded != registry_sha256:
-        raise ValueError(
-            "The dataset was tokenized with gene panel registry "
-            f"{recorded[:12]}, but is read "
-            + (f"with registry {registry_sha256[:12]}" if registry_sha256
-               else "without a registry")
-            + ": its stored gene_panel values are that registry's panel "
-            "values. Set data.gene_panel_registry_path to that registry.")
+        raise ValueError(_registry_mismatch(recorded, registry_sha256))
 
 
 def _first_int(value) -> int:
@@ -463,17 +547,28 @@ class GenePanelLookup:
 
     (a) a stored value in the registry's range ``[base, base + n_panels)``
         (data tokenized with the registry) is kept;
-    (b) otherwise (legacy values of the size rule, 0) the row gets the panel
-        value of its batch;
-    (c) a row whose batch has no panel gets 0 (padding): training refuses
-        such rows (`check`);
+    (b) otherwise, in data tokenized with this registry (`stored_with`
+        'registry', `for_dataset`), the row gets 0: its genes matched no
+        panel when it was tokenized (or it was tokenized without its
+        gene_panel metatoken);
+    (c) otherwise (legacy values of the size rule, 0) the row gets the panel
+        value of its batch, or 0 (padding) if its batch has no panel:
+        training refuses such rows (`check`);
     (d) a panel the model was not trained on (`trained`, inference) gets 0.
 
+    The cell datasets bind the lookup to the dataset they read
+    (`for_dataset`): rule (b) applies to data whose record names this
+    registry, rule (c) to data whose record names none (the legacy size
+    rule) and to data without a record (with a warning if such data hold
+    values in the registry's range, `check`).
+
     A cell dataset that keeps its metatokens and has 'gene_panel' among them
-    pads all metatokens of the rows that get 0 (rules (c) and (d)): a model
+    pads all metatokens of the rows that get 0 (rules (b) to (d)): a model
     never sees an unknown gene panel next to kept metatokens, whereas all
     metatokens padded together is the state training gives them when it pads
-    metatokens (`mask.special_token_pad_ratio`).
+    metatokens (`mask.special_token_pad_ratio` > 0; for a model trained with
+    ratio 0 these rows are out of its training distribution, as with padded
+    metatokens, and the warning of `check` says so).
 
     The lookup is a few KB and is pickled into the DataLoader workers with
     the cell dataset.
@@ -503,6 +598,17 @@ class GenePanelLookup:
         Name (key without 'spv_') per stored value of every ``spv_`` key of
         the token dictionary (for messages about batches outside the
         registry).
+    special_token_pad_ratio:
+        The model's `mask.special_token_pad_ratio` (inference), which the
+        warning about rows whose metatokens are all padded names; `None` if
+        unknown.
+
+    Attributes
+    ----------
+    stored_with:
+        How the stored values of the bound dataset were set (`for_dataset`):
+        'registry' (tokenized with this registry), 'legacy' (the size rule)
+        or `None` (unknown: no record; the default of an unbound lookup).
     """
 
     def __init__(self,
@@ -516,6 +622,7 @@ class GenePanelLookup:
                  registry_sha256: str | None = None,
                  batch_keys: dict | None = None,
                  spv_names: dict | None = None,
+                 special_token_pad_ratio: float | None = None,
                  ):
         if on_unknown not in ('raise', 'pad'):
             raise ValueError(
@@ -533,16 +640,54 @@ class GenePanelLookup:
         self.registry_sha256 = registry_sha256
         self.batch_keys = dict(batch_keys or {})
         self.spv_names = dict(spv_names or {})
+        self.special_token_pad_ratio = (
+            None if special_token_pad_ratio is None
+            else float(special_token_pad_ratio))
+        self.stored_with = None
 
     @property
     def max_value(self) -> int:
         """Largest value the lookup feeds (0 without panels)."""
         return self.base + self.n_panels - 1 if self.n_panels else 0
 
+    def with_stored(self, stored_with: str | None) -> 'GenePanelLookup':
+        """
+        A copy for data whose stored values were set as `stored_with` says:
+        'registry' (tokenized with this registry), 'legacy' (the size rule)
+        or `None` (unknown).
+        """
+        if stored_with not in ('registry', 'legacy', None):
+            raise ValueError(
+                "stored_with must be 'registry', 'legacy' or None, got "
+                f"{stored_with!r}.")
+        bound = copy.copy(self)
+        bound.stored_with = stored_with
+        return bound
+
+    def for_dataset(self, dataset) -> 'GenePanelLookup':
+        """
+        A copy bound to `dataset` (`with_stored`): its record
+        (`dataset_gene_panel_registry`) says whether its values were set by
+        this registry, by the legacy size rule, or is missing.
+
+        Raises
+        ----------
+        ValueError:
+            If the dataset was tokenized with another registry.
+        """
+        stored_with, recorded = dataset_gene_panel_registry(dataset)
+        if recorded is not None and recorded != self.registry_sha256:
+            raise ValueError(_registry_mismatch(recorded,
+                                                self.registry_sha256))
+        return self.with_stored(stored_with)
+
     def panel_value(self, stored: int, batch: int) -> int:
         """Value of a row by rules (a) to (c), before rule (d)."""
         if self.base <= stored < self.base + self.n_panels:
             return stored
+        if self.stored_with == 'registry':
+            # Tokenized with this registry: its genes matched no panel
+            return 0
         if 0 <= batch < len(self.lut):
             return max(int(self.lut[batch]), 0)
         return 0
@@ -620,7 +765,9 @@ class GenePanelLookup:
         ----------
         summary:
             Row counts ('rows', 'rows_in_registry_range', 'remapped_rows',
-            'unknown_rows', 'untrained_rows'), the ids of the panels the rows
+            'unknown_rows' (rows without a panel: rules (b) and (c)),
+            'unmatched_rows' (those of rule (b)), 'untrained_rows'), the ids
+            of the panels the rows
             get before rule (d) ('panel_ids_used'), and the rows per panel id
             ('rows_per_panel').
 
@@ -628,16 +775,19 @@ class GenePanelLookup:
         ----------
         ValueError:
             For 'raise': a dataset without `gene_panel_value`, or rows whose
-            batch has no panel. For mechanisms in `labels_read_by`: rows that
-            get 0.
+            batch has no panel (or, in data tokenized with the registry,
+            whose genes matched no panel). For mechanisms in
+            `labels_read_by`: rows that get 0. For data tokenized with the
+            registry: stored values that are neither its panel values nor 0.
         """
         import pyarrow as pa
         import pyarrow.compute as pc
 
         present = set(_underlying_table(dataset).column_names)
         summary = {'rows': 0, 'rows_in_registry_range': 0, 'remapped_rows': 0,
-                   'unknown_rows': 0, 'untrained_rows': 0,
-                   'panel_ids_used': [], 'rows_per_panel': {}}
+                   'unknown_rows': 0, 'unmatched_rows': 0,
+                   'untrained_rows': 0, 'panel_ids_used': [],
+                   'rows_per_panel': {}}
         if 'gene_panel_value' not in present:
             if self.on_unknown == 'raise':
                 raise ValueError(
@@ -671,48 +821,90 @@ class GenePanelLookup:
                               counts.field('counts').to_numpy()):
                 pair_rows[int(key)] += int(n)
 
+        # Rows whose batch has no panel (rule (c)), rows of data tokenized
+        # with the registry whose genes matched no panel (rule (b)), and rows
+        # of such data with values that are no panel values of it
         unknown = defaultdict(int)
         unknown_legacy = defaultdict(int)
+        unmatched = defaultdict(int)
+        foreign = defaultdict(int)
         untrained = defaultdict(lambda: defaultdict(int))
         rows_per_panel = defaultdict(int)
         for key, n in pair_rows.items():
             batch, stored = key >> 32, key & 0xFFFFFFFF
             summary['rows'] += n
-            if self.base <= stored < self.base + self.n_panels:
+            in_range = self.base <= stored < self.base + self.n_panels
+            if in_range:
                 summary['rows_in_registry_range'] += n
+            elif self.stored_with == 'registry' and stored != 0:
+                foreign[batch] += n
             value = self.panel_value(stored, batch)
             final = self.final_value(stored, batch)
             if final != stored:
                 summary['remapped_rows'] += n
             if value == 0:
-                unknown[batch] += n
-                if stored != 0:
-                    unknown_legacy[batch] += n
+                if self.stored_with == 'registry':
+                    unmatched[batch] += n
+                else:
+                    unknown[batch] += n
+                    if stored != 0:
+                        unknown_legacy[batch] += n
                 continue
             panel_id = self.panel_ids[value - self.base]
             rows_per_panel[panel_id] += n
             if final == 0:
                 untrained[panel_id][batch] += n
-        summary['unknown_rows'] = sum(unknown.values())
+        summary['unmatched_rows'] = sum(unmatched.values())
+        summary['unknown_rows'] = (sum(unknown.values())
+                                   + summary['unmatched_rows'])
         summary['untrained_rows'] = sum(
             sum(rows.values()) for rows in untrained.values())
         summary['panel_ids_used'] = sorted(rows_per_panel)
         summary['rows_per_panel'] = dict(sorted(rows_per_panel.items()))
 
+        if foreign:
+            raise ValueError(
+                f"{sum(foreign.values())} rows of {len(foreign)} batches of "
+                "data tokenized with the gene panel registry (sha256 "
+                f"{str(self.registry_sha256)[:12]}) hold gene_panel values "
+                "that are neither its panel values "
+                f"({self.base} to {self.max_value}) nor 0: "
+                f"{self._listing(foreign)}. The record of the data does not "
+                "fit their values: re-tokenize them.")
+        if self.stored_with is None and summary['rows_in_registry_range']:
+            warnings.warn(
+                f"{summary['rows_in_registry_range']} rows hold gene_panel "
+                "values in the range of the gene panel registry (sha256 "
+                f"{str(self.registry_sha256)[:12]}), but the dataset has no "
+                "record of the registry it was tokenized with (its folder's "
+                "terra_tokenizer_params.json or its dataset info): these "
+                "values are read as panels of this registry, and the value 0 "
+                "of other rows as a legacy value (the panel of their batch). "
+                "Tokenize the data with a TERRA that records the registry.",
+                UserWarning, stacklevel=2)
         if unknown and self.on_unknown == 'raise':
             raise ValueError(
-                f"{summary['unknown_rows']} rows of {len(unknown)} batches "
+                f"{sum(unknown.values())} rows of {len(unknown)} batches "
                 "have no panel in the gene panel registry "
                 f"(sha256 {str(self.registry_sha256)[:12]}): "
                 f"{self._listing(unknown)}. Rebuild the registry from the "
                 "silver files of every batch of the corpus.")
+        if unmatched and self.on_unknown == 'raise':
+            raise ValueError(
+                f"{summary['unmatched_rows']} rows of {len(unmatched)} "
+                "batches were tokenized with the gene panel registry (sha256 "
+                f"{str(self.registry_sha256)[:12]}), but their genes matched "
+                f"no panel of it (gene_panel 0): {self._listing(unmatched)}. "
+                "Every training row needs a panel: rebuild the registry from "
+                "the silver files of every batch of the corpus.")
         untrained_rows = defaultdict(int)
         for per_batch in untrained.values():
             for batch, n in per_batch.items():
                 untrained_rows[batch] += n
         no_panel_rows = defaultdict(int, unknown)
-        for batch, n in untrained_rows.items():
-            no_panel_rows[batch] += n
+        for rows in (unmatched, untrained_rows):
+            for batch, n in rows.items():
+                no_panel_rows[batch] += n
         if self.labels_read_by and no_panel_rows:
             raise ValueError(
                 f"{', '.join(self.labels_read_by)} read gene_panel_value as a "
@@ -724,21 +916,39 @@ class GenePanelLookup:
             reasons = []
             if unknown:
                 reasons.append(
-                    f"{summary['unknown_rows']} have no panel in the gene "
+                    f"{sum(unknown.values())} have no panel in the gene "
                     f"panel registry ({self._listing(unknown)})")
+            if unmatched:
+                reasons.append(
+                    f"{summary['unmatched_rows']} were tokenized with the "
+                    "registry, and their genes matched none of its panels "
+                    f"({self._listing(unmatched)})")
             if untrained:
                 reasons.append(
                     f"{summary['untrained_rows']} have gene panels the model "
                     f"did not see in training ({', '.join(sorted(untrained))}"
                     f"; {self._listing(untrained_rows)})")
+            ratio = self.special_token_pad_ratio
+            if ratio is not None and not ratio:
+                state = (
+                    "The model never saw an unknown gene panel next to kept "
+                    "metatokens, and it was trained with its metatokens in "
+                    "every sequence (mask.special_token_pad_ratio 0): these "
+                    "rows are embedded out of its training distribution, as "
+                    "they would be with all metatokens padded "
+                    "(keep_special_tokens=False).")
+            else:
+                state = (
+                    "The model never saw an unknown gene panel next to kept "
+                    "metatokens, but all metatokens padded together is the "
+                    "state training gives them when it pads metatokens "
+                    "(mask.special_token_pad_ratio > 0"
+                    + (f"; this model: {ratio:g}" if ratio else '') + ").")
             warnings.warn(
                 f"{sum(no_panel_rows.values())} rows of {len(no_panel_rows)} "
                 f"batches get all their metatokens "
                 f"({', '.join(padded_metatokens)}) padded (set to 0): "
-                f"{'; '.join(reasons)}. The model never saw an unknown gene "
-                "panel next to kept metatokens, but all metatokens padded "
-                "together is the state training gives them when it pads "
-                "metatokens (mask.special_token_pad_ratio > 0).",
+                f"{'; '.join(reasons)}. {state}",
                 UserWarning, stacklevel=2)
         else:
             if unknown_legacy:
@@ -748,6 +958,13 @@ class GenePanelLookup:
                     "registry get gene_panel 0 (padding): "
                     f"{self._listing(unknown_legacy)}.", UserWarning,
                     stacklevel=2)
+            if unmatched:
+                warnings.warn(
+                    f"{summary['unmatched_rows']} rows of {len(unmatched)} "
+                    "batches were tokenized with the gene panel registry and "
+                    "their genes matched none of its panels: their gene_panel "
+                    f"value is 0 (padding) ({self._listing(unmatched)}).",
+                    UserWarning, stacklevel=2)
             if untrained:
                 warnings.warn(
                     f"{summary['untrained_rows']} rows of "

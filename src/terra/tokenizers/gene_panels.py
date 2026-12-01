@@ -860,7 +860,8 @@ class GenePanelRegistry:
             warnings.warn(UnknownGenePanelWarning(
                 'The data has no gene of the vocabulary, so it has no gene '
                 "panel; its gene_panel value is 0 (padding), and a model "
-                "with a gene panel registry pads all its metatokens."),
+                "trained with a gene panel registry pads all its metatokens "
+                "when it keeps them (keep_special_tokens=True)."),
                 stacklevel=2)
             return PanelMatch(None, 0, False, None, None, None, 0)
         index = self._by_sha.get(gene_list_sha256(genes))
@@ -892,8 +893,10 @@ class GenePanelRegistry:
             f"in the gene panel registry '{self.path}': the closest panel is "
             f"{panel['id']} ({panel['n_genes']} genes, Jaccard "
             f"{float(jaccard):.3f} < {float(threshold):g}). Its gene_panel "
-            "value is 0 (padding), and a model with a gene panel registry "
-            "pads all its metatokens."), stacklevel=2)
+            "value is 0 (padding), and a model trained with a gene panel "
+            "registry pads all its metatokens when it keeps them "
+            "(keep_special_tokens=True), also when the data's batch has a "
+            "panel in the registry."), stacklevel=2)
         return PanelMatch(None, 0, False, None, panel['id'], float(jaccard),
                           n_genes, intersection, union)
 
@@ -1114,10 +1117,15 @@ def model_lookup(model_config: dict,
             'panels of its training rows (data.gene_panel_training_panel_ids), '
             'so every panel of the registry counts as trained.',
             UserWarning, stacklevel=2)
-    return registry.lookup(
+    lookup = registry.lookup(
         token_dict, on_unknown='pad', trained_panel_ids=trained,
         labels_read_by=[name for name, _, _ in
                         gene_panel_label_readers(model_config)])
+    # Named in the warning about rows whose metatokens are all padded
+    lookup.special_token_pad_ratio = float(
+        (model_config.get('mask') or {}).get('special_token_pad_ratio')
+        or 0.0)
+    return lookup
 
 
 def gene_panel_record(match: PanelMatch,
@@ -1159,8 +1167,11 @@ def gene_panel_record(match: PanelMatch,
     """
     trained = (model_config.get('data') or {}).get(
         'gene_panel_training_panel_ids')
+    # The data were tokenized with the registry: a value 0 (no matching
+    # panel) is fed as 0, whatever panel the data's batch has
     lookup = registry.lookup(token_dict, on_unknown='pad',
-                             trained_panel_ids=trained)
+                             trained_panel_ids=trained).with_stored(
+                                 'registry')
     fed = lookup.final_value(int(match.value), int(batch_value))
     return {
         'registry_sha256': str(registry.sha256),

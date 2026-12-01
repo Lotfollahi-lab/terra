@@ -20,7 +20,9 @@ and this project adheres to [Semantic Versioning][].
     read with the registry's values without re-tokenizing it. The registry
     travels with the model (run folder, Hub bundles); at inference, new data
     get the panel their genes match, and cells whose panel is unknown or was
-    not seen in training get all metatokens padded. Without a registry,
+    not seen in training get all metatokens padded. Datasets tokenized with a
+    registry record it, also in memory, and are refused by models of another
+    registry. Without a registry,
     tokenization, training and inference are unchanged, and models that read
     the gene panel warn about the legacy rule.
 -   Compact storage of cell-graph tokenized datasets

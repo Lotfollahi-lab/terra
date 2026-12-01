@@ -92,6 +92,7 @@ from ..preprocessors.normalizers import normalize_by_read_depth
 from ..preprocessors.normalizers import normalize_by_seurat
 from ..preprocessors.normalizers import normalize_by_shifted_log
 from ..preprocessors.normalizers import normalize_by_pflog1ppf
+from ..datasets.special_values import record_dataset_registry
 from .gene_panels import GenePanelRegistry, LegacyGenePanelWarning
 from .params import write_tokenizer_params
 from .tokenize import (process_gene_expr, process_gene_tokens,
@@ -806,6 +807,39 @@ class CellBaseTokenizer(ABC):
         dataset:
             Hugging Face dataset containing the tokenized cells.
         """
+        dataset = self._create_hf_dataset(
+            dataset_dict, use_generator=use_generator,
+            cache_directory_path=cache_directory_path,
+            keep_in_memory=keep_in_memory)
+        # The gene panel registry that set the stored gene_panel values
+        # travels with the dataset (its info), also when it is not saved
+        # with a tokenizer record (e.g. tokenize_adata), so that a model
+        # reads them as this registry's panels
+        registry_sha256 = self._stored_gene_panel_registry_sha256()
+        if registry_sha256 is not None:
+            record_dataset_registry(dataset, registry_sha256)
+        return dataset
+
+    def _stored_gene_panel_registry_sha256(self) -> str | None:
+        """
+        sha256 of the gene panel registry that sets the stored gene_panel
+        values (as `terra_tokenizer_params.json` records it); `None` for the
+        legacy size rule or without gene_panel values.
+        """
+        registry = getattr(self, 'gene_panel_registry', None)
+        if (registry is None or not self.include_special_tokens
+                or (self.special_tokens is not None
+                    and 'gene_panel' not in self.special_tokens)):
+            return None
+        return registry.sha256
+
+    def _create_hf_dataset(self,
+                           dataset_dict: dict,
+                           use_generator: bool = False,
+                           cache_directory_path: Path | str | None = None,
+                           keep_in_memory: bool = False,
+                           ) -> Dataset:
+        """The Hugging Face dataset of `_create_dataset`."""
         # Create Hugging Face dataset
         logger.info('Creating Hugging Face dataset...')
         # The compact format sets its dtypes explicitly (inferred, the columns

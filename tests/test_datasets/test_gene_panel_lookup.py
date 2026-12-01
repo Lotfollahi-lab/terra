@@ -398,3 +398,147 @@ def test_check_scans_only_the_rows_read(panel_corpus):
     # a lookup in a small group of rows at a time gives the same summary
     lookup = without_14.lookup(panel_corpus.token_dict)
     assert lookup.check(split, group_rows=7) == lookup.check(split)
+
+
+def _in_memory(panel_corpus, batch_key, adata=None, **kwargs):
+    """A file tokenized in memory, as ``tokenize_adata`` tokenizes data."""
+    from terra.tokenizers import CellGraphTokenizer
+    tokenizer = CellGraphTokenizer(**panel_corpus.tokenizer_kwargs(
+        storage_format='compact', **kwargs))
+    dataset = tokenizer._create_dataset(tokenizer._tokenize_adata(
+        adata=panel_corpus.adata(batch_key) if adata is None else adata))
+    columns = [c for c in dataset.features if c not in ('cell_id',
+                                                        'cell_ids')]
+    dataset.set_format(type='torch', columns=columns,
+                       output_all_columns=True)
+    return dataset
+
+
+def test_datasets_record_the_registry_of_their_values(panel_corpus,
+                                                      tmp_path):
+    from datasets import concatenate_datasets, load_from_disk
+
+    from terra.datasets.special_values import dataset_gene_panel_registry
+    registry = panel_corpus.registry()
+    # files tokenized with the registry: their folder record and their info
+    files = _load(panel_corpus.registry_corpus('compact'))
+    assert dataset_gene_panel_registry(files) == ('registry',
+                                                  registry.sha256)
+    # a corpus tokenized without one: its folder record names none
+    assert dataset_gene_panel_registry(
+        _load(panel_corpus.legacy_corpus('compact'))) == ('legacy', None)
+    # in memory: nothing without a registry, the dataset info with one
+    assert dataset_gene_panel_registry(
+        _in_memory(panel_corpus, '10_b0')) == (None, None)
+    tokenized = _in_memory(panel_corpus, '10_b0',
+                           gene_panel_registry_path=panel_corpus
+                           .registry_path())
+    assert dataset_gene_panel_registry(tokenized) == ('registry',
+                                                      registry.sha256)
+    # the record travels with the dataset
+    tokenized.save_to_disk(str(tmp_path / 'saved'))
+    for copied in (tokenized.select([0, 2]),
+                   concatenate_datasets([tokenized, tokenized]),
+                   load_from_disk(str(tmp_path / 'saved'))):
+        assert dataset_gene_panel_registry(copied) == ('registry',
+                                                       registry.sha256)
+    # datasets of two registries cannot be read as one
+    other = _in_memory(panel_corpus, '10_b0',
+                       gene_panel_registry_path=panel_corpus.registry_path(
+                           exclude=('8_b0',)))
+    with pytest.raises(ValueError, match='several gene panel registries'):
+        dataset_gene_panel_registry(concatenate_datasets([tokenized, other]))
+    # data tokenized without the gene_panel metatoken hold no panel values
+    no_panel = _in_memory(panel_corpus, '10_b0',
+                          gene_panel_registry_path=panel_corpus
+                          .registry_path(),
+                          special_tokens=['assay', 'batch'])
+    assert dataset_gene_panel_registry(no_panel) == (None, None)
+
+
+def test_data_tokenized_in_memory_with_another_registry_are_refused(
+        panel_corpus):
+    registry = panel_corpus.registry()
+    other = panel_corpus.registry(exclude=('8_b0',))
+    value = _panel_value(registry, '10_b0')
+    # the panel values of the registry without 8_b0 are shifted: its value
+    # `value` is another panel
+    assert _panel_value(other, '10_b0') != value
+    dataset = _in_memory(panel_corpus, '10_b0',
+                         gene_panel_registry_path=panel_corpus
+                         .registry_path())
+    with pytest.raises(ValueError, match='tokenized with gene panel '
+                                         'registry'):
+        _cell_dataset(panel_corpus, dataset, other.lookup(
+            panel_corpus.token_dict, on_unknown='pad'))
+    cell = _cell_dataset(panel_corpus, dataset, registry.lookup(
+        panel_corpus.token_dict, on_unknown='pad'))
+    assert cell.gene_panel_lookup.stored_with == 'registry'
+    for item in _items(cell):
+        assert int(item['gene_panel_value']) == value
+        assert int(item['values'][GENE_PANEL_POSITION]) == value
+    # without its record the stored values are read as this registry's,
+    # with a warning
+    dataset.info.description = ''
+    with pytest.warns(UserWarning, match='has no record of the registry it '
+                                         'was tokenized with'):
+        cell = _cell_dataset(panel_corpus, dataset, other.lookup(
+            panel_corpus.token_dict, on_unknown='pad'))
+    assert cell.gene_panel_lookup.stored_with is None
+
+
+def test_rows_whose_genes_matched_no_panel_have_no_panel(panel_corpus):
+    from terra.tokenizers.gene_panels import UnknownGenePanelWarning
+    registry = panel_corpus.registry()
+    adata = panel_corpus.adata('10_b0')
+    adata = adata[:, :adata.n_vars // 2].copy()
+    with pytest.warns(UnknownGenePanelWarning, match='closest panel'):
+        dataset = _in_memory(panel_corpus, '10_b0', adata=adata,
+                             gene_panel_registry_path=panel_corpus
+                             .registry_path())
+    assert set(np.asarray(dataset['gene_panel_value']).ravel()) == {0}
+    # the batch 10_b0 has a panel, which rows of a legacy corpus get; these
+    # rows were tokenized with the registry and have none: at inference all
+    # their metatokens are padded
+    with pytest.warns(UserWarning, match=(
+            rf'{len(dataset)} rows of 1 batches get all their metatokens '
+            r'\(assay, gene_panel, batch\) padded \(set to 0\): '
+            rf'{len(dataset)} were tokenized with the registry, and their '
+            r'genes matched none of its panels \(10_b0')):
+        cell = _cell_dataset(panel_corpus, dataset, registry.lookup(
+            panel_corpus.token_dict, on_unknown='pad'))
+    assert cell.gene_panel_summary['unmatched_rows'] == len(dataset)
+    assert cell.gene_panel_summary['unknown_rows'] == len(dataset)
+    for item, reference in zip(_items(cell),
+                               _padded_items(panel_corpus, dataset)):
+        _assert_same(item, reference)
+    # training refuses them
+    with pytest.raises(ValueError, match='their genes matched no panel'):
+        _cell_dataset(panel_corpus, dataset,
+                      registry.lookup(panel_corpus.token_dict))
+    # read as legacy values (no record), the value 0 is the batch's panel
+    dataset.info.description = ''
+    cell = _cell_dataset(panel_corpus, dataset, registry.lookup(
+        panel_corpus.token_dict, on_unknown='pad'))
+    for item in _items(cell):
+        assert int(item['gene_panel_value']) == _panel_value(registry,
+                                                             '10_b0')
+
+
+def test_registry_records_must_fit_the_stored_values(panel_corpus):
+    from datasets import Dataset
+    registry = panel_corpus.registry()
+    lookup = registry.lookup(panel_corpus.token_dict, on_unknown='pad')
+    batch = panel_corpus.batch_value('10_b0')
+    panel = next(p['id'] for p in registry.panels
+                 if '10_b0' in p['batches'])
+    rows = Dataset.from_dict({'gene_panel_value': [[registry.base - 1], [0]],
+                              'batch_value': [[batch], [batch]]})
+    with pytest.raises(ValueError, match='neither its panel values'):
+        lookup.with_stored('registry').check(rows)
+    # read as legacy rows, both get their batch's panel
+    for stored_with in ('legacy', None):
+        summary = lookup.with_stored(stored_with).check(rows)
+        assert summary['rows_per_panel'] == {panel: 2}
+    with pytest.raises(ValueError, match="stored_with must be"):
+        lookup.with_stored('other')

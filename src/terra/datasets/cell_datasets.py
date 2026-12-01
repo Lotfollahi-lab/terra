@@ -10,7 +10,6 @@ from torch.utils.data import Dataset
 from .compact import (check_n_nonzero_tokens, data_segment_length,
                       expand_compact_item, is_compact,
                       layout_n_nonzero_tokens)
-from .special_values import check_dataset_registry
 
 
 logger = logging.getLogger(__name__)
@@ -120,7 +119,10 @@ class CellBaseDataset(Dataset):
             of its batch's panel when it is read, before anything else reads
             it (metatoken and metadata), and the rows the dataset reads are
             checked when it is built (`GenePanelLookup.check`, whose summary
-            is kept as `gene_panel_summary`). Rows that get no panel the
+            is kept as `gene_panel_summary`). The lookup is bound to the
+            dataset (`GenePanelLookup.for_dataset`): data tokenized with the
+            registry keep their values, and their rows stored with 0 (genes
+            that matched no panel) have no panel. Rows that get no panel the
             model was trained on (value 0, at inference) have all their
             metatokens padded when 'gene_panel' is one of `special_tokens`
             and they are kept: in the state the mask collator gives padded
@@ -270,17 +272,19 @@ class CellBaseDataset(Dataset):
         # the registry's panel values in __getitem__. Rows that get no
         # panel the model was trained on (inference) have all their
         # metatokens padded when the metatokens are kept and include
-        # gene_panel (GenePanelLookup)
-        self.gene_panel_lookup = gene_panel_lookup
+        # gene_panel (GenePanelLookup). The lookup is bound to the dataset:
+        # its record says whether its values were set by the registry (a
+        # row stored with 0 then has no panel) or by the legacy size rule,
+        # and data of another registry are refused
+        self.gene_panel_lookup = (
+            gene_panel_lookup.for_dataset(self.dataset)
+            if gene_panel_lookup is not None else None)
         self.gene_panel_summary = None
         self.pad_metatokens_without_panel = (
             gene_panel_lookup is not None and not pad_special_tokens
             and 'gene_panel' in special_tokens)
         if gene_panel_lookup is not None:
-            if gene_panel_lookup.registry_sha256 is not None:
-                check_dataset_registry(self.dataset,
-                                       gene_panel_lookup.registry_sha256)
-            self.gene_panel_summary = gene_panel_lookup.check(
+            self.gene_panel_summary = self.gene_panel_lookup.check(
                 self.dataset,
                 padded_metatokens=(list(special_tokens)
                                    if self.pad_metatokens_without_panel

@@ -1104,7 +1104,7 @@ def train(args: dict,
         # model never saw (e.g. only in held-out batches) as unknown
         rows_per_panel = {}
         for split in train_splits:
-            summary = gene_panel_lookup.check(split)
+            summary = gene_panel_lookup.for_dataset(split).check(split)
             for panel_id, rows in summary['rows_per_panel'].items():
                 rows_per_panel[panel_id] = rows_per_panel.get(
                     panel_id, 0) + rows

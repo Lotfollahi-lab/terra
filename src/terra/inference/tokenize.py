@@ -148,7 +148,10 @@ def tokenize_adata(adata: ad.AnnData,
     metatoken and was trained with a gene panel registry (its copy in the
     model folder, `terra.tokenizers.gene_panels`) gets the value of the
     registry panel that the data's genes match; data matching no panel get 0
-    and an `UnknownGenePanelWarning`.
+    and an `UnknownGenePanelWarning` (with kept metatokens, all their
+    metatokens are then padded). The dataset records the registry in its
+    info (`terra.datasets.special_values.dataset_gene_panel_registry`), so
+    that a model trained with another registry refuses it.
 
     Parameters
     -----------

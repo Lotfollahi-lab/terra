@@ -323,20 +323,52 @@ def test_untrained_panels_pad_all_metatokens(tiny, registry_path, tmp_path):
 
 
 def test_unknown_panels_pad_all_metatokens(tiny, registry_path, tmp_path):
+    from terra.datasets.special_values import dataset_gene_panel_registry
     bundle = _bundle(tiny, registry_path, 'gp')
-    # 30 of the 60 genes: no panel (Jaccard 0.75 with the 40-gene panel),
-    # and the toy batch's panel is not taken from its batch value either:
-    # the data's batch is ds1_b1 here, whose panel has 40 genes
+    registry = _registry(registry_path)
+    # 30 of the 60 genes: no panel (Jaccard 0.75 with the 40-gene panel).
+    # The data's batch is ds1_b1, a registry batch whose panel (40 genes)
+    # the rows of a legacy corpus of ds1_b1 get: data tokenized with the
+    # registry do not get it
     adata = tiny.adata(uns=dict(tiny.uns, batch='b1'))[:, :30].copy()
     with pytest.warns(UnknownGenePanelWarning, match='closest panel'):
         dataset = _tokenize(bundle, adata, tmp_path / 'a')
     assert set(np.asarray(dataset['gene_panel_value']).ravel()) == {0}
-    # the batch value gives the row the panel of its corpus batch (ds1_b1)
-    batch = _first_batch(dataset, bundle)
-    registry = _registry(registry_path)
-    assert (batch['values'][:, GENE_PANEL_POSITION] == registry.panel_value(
-        _panel_id(registry_path, 'ds1_b1'))).all()
-    # without a batch metatoken the row has no panel: all metatokens padded
+    assert dataset_gene_panel_registry(dataset) == ('registry',
+                                                    registry.sha256)
+    with pytest.warns(UserWarning, match=(
+            r'get all their metatokens \(gene_panel, batch\) padded .* '
+            r'were tokenized with the registry, and their genes matched '
+            r'none of its panels')):
+        batch = _first_batch(dataset, bundle)
+    for key in ('tokens', 'values', 'segments'):
+        assert not batch[key][:, :len(SPECIAL)].any(), key
+    with pytest.warns(UserWarning, match='get all their metatokens'):
+        kept = embed_dataset(dataset, str(bundle), keep_special_tokens=True,
+                             **KW)
+    padded = embed_dataset(dataset, str(bundle), **KW)
+    np.testing.assert_allclose(kept['cell_emb'], padded['cell_emb'],
+                               rtol=1e-5, atol=1e-6)
+    # the pipeline feeds and records the same
+    with pytest.warns(UserWarning, match='get all their metatokens'):
+        out = _pipeline(bundle, adata, tmp_path / 'pipeline',
+                        keep_special_tokens=True)
+    record = out.uns['terra_gene_panel']
+    assert record['value'] == record['value_fed'] == 0
+    assert record['metatokens_padded'] and not record['seen_in_training']
+    assert record['panel_id'] == ''
+    np.testing.assert_allclose(out.obsm['cell_emb'], padded['cell_emb'],
+                               rtol=1e-5, atol=1e-6)
+    # a legacy corpus row of ds1_b1 stored with 0 gets the batch's panel
+    from terra.tokenizers.gene_panels import model_lookup
+    lookup = model_lookup(_config(tiny, registry_path), bundle,
+                          _token_dict())
+    item = {'gene_panel_value': np.array([0]),
+            'batch_value': np.asarray(dataset[0]['batch_value']).reshape(1)}
+    assert not lookup.with_stored('legacy')(item)
+    assert int(item['gene_panel_value'][0]) == registry.panel_value(
+        _panel_id(registry_path, 'ds1_b1'))
+    # without a batch metatoken the row has no panel either
     config = _config(tiny, registry_path)
     config['meta']['special_tokens'] = ['gene_panel']
     no_batch = tiny.bundle('gp_no_batch', config)
@@ -344,8 +376,8 @@ def test_unknown_panels_pad_all_metatokens(tiny, registry_path, tmp_path):
     with pytest.warns(UnknownGenePanelWarning):
         dataset = _tokenize(no_batch, adata, tmp_path / 'b')
     with pytest.warns(UserWarning, match=(
-            r'get all their metatokens \(gene_panel\) padded .* have no panel '
-            r'in the gene panel registry')):
+            r'get all their metatokens \(gene_panel\) padded .* genes '
+            r'matched none of its panels')):
         batch = _first_batch(dataset, no_batch)
     assert not batch['tokens'][:, 0].any()
     with pytest.warns(UserWarning, match='get all their metatokens'):
@@ -354,6 +386,25 @@ def test_unknown_panels_pad_all_metatokens(tiny, registry_path, tmp_path):
     padded = embed_dataset(dataset, str(no_batch), **KW)
     np.testing.assert_allclose(kept['cell_emb'], padded['cell_emb'],
                                rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize('ratio', [None, 0.3])
+def test_padded_rows_are_described_by_the_pad_ratio(tiny, registry_path,
+                                                    tmp_path, ratio):
+    # the model was trained on the 40-gene panel only, with or without
+    # padded metatokens in training
+    config = _config(tiny, registry_path,
+                     trained=[_panel_id(registry_path, 'ds1_b1')])
+    if ratio is not None:
+        config.setdefault('mask', {})['special_token_pad_ratio'] = ratio
+    bundle = tiny.bundle(f'gp_ratio_{ratio}', config)
+    shutil.copyfile(registry_path, bundle / REGISTRY_FILE_NAME)
+    dataset = _tokenize(bundle, tiny.adata(uns=tiny.uns), tmp_path / 'a')
+    expected = (r'mask.special_token_pad_ratio 0\): these rows are embedded '
+                r'out of its training distribution' if ratio is None
+                else r'state training gives them .* this model: 0.3')
+    with pytest.warns(UserWarning, match=expected):
+        _first_batch(dataset, bundle)
 
 
 def test_configs_without_training_panels_feed_every_panel(
