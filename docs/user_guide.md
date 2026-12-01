@@ -227,7 +227,11 @@ not present in the model's training data and are excluded":
   genes and is refilled from its stored genes. For the corpus settings this
   equals tokenizing with the training genes only, except where a stored
   segment was full and kept fewer genes than the model reads (counted in the
-  record as short segments).
+  record as short segments). On a precomputed evaluation split
+  (`data.precomputed_test_split`), the split selects the rows and the list
+  leaves genes out of them; the split's lengths list
+  (`data.precomputed_test_n_nonzero_tokens`) holds the lengths of the stored
+  rows and serves evaluations with and without a list.
 
 `adata.uns['terra_training_genes']` records the list and the left-out genes;
 the pipeline also writes them next to the harmonized data and into the saved
