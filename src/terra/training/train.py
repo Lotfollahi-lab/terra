@@ -53,6 +53,9 @@ from terra.models.distribution_alignment import (
 from terra.datasets.cell_datasets import (
     init_cell_dataset, rank_special_value_offset)
 from terra.datasets.dataloaders import init_dataloader_and_sampler
+from terra.datasets.panel_subsampling import (
+    EPOCH as PANEL_STATS_EPOCH, PanelStatsTotals,
+    panel_subsampler_from_config, recorded_data_keys)
 from terra.datasets.special_values import (
     RANK_REGISTRY_MESSAGE, SPECIAL_VALUE_NAMES, check_dataset_registry,
     check_gene_panel_label_range, check_special_value_range,
@@ -63,7 +66,7 @@ from terra.masks.utils import apply_masks, padding_key_masks
 from terra.models.utils import repeat_interleave_batch
 from terra.tokenizers.gene_panels import (
     REGISTRY_FILE_NAME, GenePanelRegistry, file_sha256,
-    gene_panel_label_readers, legacy_gene_panel_warning)
+    gene_panel_label_readers, gene_panel_used, legacy_gene_panel_warning)
 from terra.tokenizers.params import reconcile_tokenizer_params
 from terra.tokenizers.training_genes import write_run_training_genes
 from terra.utils.distributed import init_distributed
@@ -443,6 +446,121 @@ def _gene_panel_registry(args: dict,
     return registry, lookup, label_readers
 
 
+def _check_panel_subsampling(args: dict,
+                             tokenizer_type: str,
+                             sampling_strategy,
+                             use_sampler: bool) -> None:
+    """
+    Refuse the options gene-panel subsampling (`data.panel_subsample`) does
+    not work with, and warn when the length-grouped sampler is off.
+    """
+    unsupported = []
+    if tokenizer_type != 'cell_graph':
+        unsupported.append(f"data.tokenizer_type '{tokenizer_type}' (only "
+                           "'cell_graph' is supported)")
+    if sampling_strategy is not None:
+        unsupported.append(f"data.sampling_strategy '{sampling_strategy}'")
+    if gene_panel_used(args):
+        unsupported.append(
+            "the gene panel as a model input (the 'gene_panel' metatoken, or "
+            'an enabled correction mechanism reading gene_panel_value): a '
+            'subsampled row would carry the value of its full panel')
+    if unsupported:
+        raise ValueError('data.panel_subsample is not supported with '
+                         + '; '.join(unsupported) + '.')
+    if not use_sampler:
+        warnings.warn(
+            'data.panel_subsample with data.use_sampler false: the '
+            'length-grouped sampler, which sorts the rows of each epoch by '
+            'their subsampled lengths, is not used, so trimmed masks keep '
+            'fewer gene tokens.', UserWarning, stacklevel=3)
+
+
+def _panel_subsampling_resume_mismatch(run_folder: str,
+                                       panel_subsampler) -> str | None:
+    """
+    The error of a resumed run whose gene-panel subsampling (on, off and the
+    values of `data.panel_subsample*`) differs from the one its run folder's
+    `params.yaml` records (off for runs started before the option existed),
+    or `None`. A folder without a readable `params.yaml` is not checked.
+    """
+    path = os.path.join(run_folder, 'params.yaml')
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding='utf-8') as f:
+            recorded = yaml.safe_load(f) or {}
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        logger.warning(
+            f"Could not read '{path}' ({type(e).__name__}), so the gene-panel "
+            "subsampling of the run is not checked against this run's.")
+        return None
+    before = recorded_data_keys(recorded.get('data')
+                                if isinstance(recorded, dict) else None)
+    now = (panel_subsampler.as_data_keys() if panel_subsampler is not None
+           else {})
+    if before == now:
+        return None
+
+    def describe(keys):
+        if not keys:
+            return 'off'
+        return '{' + ', '.join(f'{key}: {value!r}'
+                               for key, value in keys.items()) + '}'
+
+    return (f"The run folder '{run_folder}' was trained with gene-panel "
+            f'subsampling {describe(before)}, but this run has '
+            f'{describe(now)}: resume with the same data.panel_subsample* '
+            'keys, or train into a new folder.')
+
+
+def _panel_subsample_batch_log(udata: dict,
+                               masks_enc,
+                               masks_pred,
+                               n_special_tokens: int,
+                               padded_masks: bool) -> dict:
+    """
+    Token use of a collated batch under gene-panel subsampling, counted on
+    the CPU tensors before the transfer: the lengths of the context and
+    target lists (trimmed: their length; padded: the valid entries per
+    cell), the gene tokens per cell (after `sample_segments`), and the share
+    of them that are context or target entries (metatokens excluded).
+    """
+    tokens = udata['tokens']
+    n_cells = max(int(tokens.shape[0]), 1)
+    n_genes = int((tokens[:, n_special_tokens:] != 0).sum())
+    lengths, gene_entries = [0.0, 0.0], 0
+    for i, (masks, valid_key) in enumerate((
+            (masks_enc, 'masks_enc_valid'), (masks_pred, 'masks_pred_valid'))):
+        valid = udata.get(valid_key) if padded_masks else None
+        for k, mask in enumerate(masks):
+            genes = mask >= n_special_tokens
+            if valid is not None:
+                genes = genes & valid[k]
+            gene_entries += int(genes.sum())
+            if k == 0:
+                lengths[i] = (float(valid[0].sum()) / n_cells
+                              if valid is not None else float(mask.shape[-1]))
+    return {
+        'panel_subsample/context_len': lengths[0],
+        'panel_subsample/target_len': lengths[1],
+        'panel_subsample/gene_tokens_per_cell': n_genes / n_cells,
+        'panel_subsample/mask_token_use': (gene_entries / n_genes
+                                           if n_genes else 0.0),
+    }
+
+
+def _panel_subsample_summary(totals: PanelStatsTotals) -> str:
+    """One line of the statistics of the rows `totals` counted."""
+    means = totals.means()
+    return (f"{totals.n_rows} rows, {means['applied']:.3f} of them "
+            f"subsampled (mean keep fraction {means['keep_fraction']:.3f}, "
+            f"floor raised in {means['floor_raised']:.3f}); read gene tokens "
+            f"kept {means['read_genes_kept']:.3f}; per subsampled row "
+            f"{means['emptied_neighbours']:.4f} emptied neighbours and "
+            f"{means['short_segments']:.4f} short segments")
+
+
 def train(args: dict,
           train_dataset: datasets.Dataset,
           resume_preempt: bool = False,
@@ -532,6 +650,11 @@ def train(args: dict,
         mega_batch_mult_max = args['data']['mega_batch_mult_max']
     else:
         mega_batch_mult_max = 1000
+    # Gene-panel subsampling of the training rows (opt-in,
+    # data.panel_subsample; None when off). Its keys are checked also when
+    # it is off (only their names), so a misspelt key cannot go unnoticed
+    panel_subsampler = panel_subsampler_from_config(
+        args['data'], seed=seed, seq_len_cell=seq_len_cell)
 
     add_cls = args['meta']['add_cls']
     gt_type = args['meta']['gt_type']
@@ -998,6 +1121,11 @@ def train(args: dict,
                     else [train_dataset])
     gene_panel_registry, gene_panel_lookup, gene_panel_label_readers_ = (
         _gene_panel_registry(args, token_dict, gt_type, train_splits))
+    if panel_subsampler is not None:
+        _check_panel_subsampling(args, tokenizer_type, sampling_strategy,
+                                 use_sampler)
+        logger.info(f'Gene-panel subsampling of the training rows: '
+                    f'{panel_subsampler}.')
 
     # Define tokenizer-specific params: with add_cls, CLS tokens (index cell
     # and neighborhood for cell_neigh, one per cell for cell_graph) precede
@@ -1229,6 +1357,21 @@ def train(args: dict,
             f"{REGISTRY_FILE_NAME}, but no gene panel registry is configured: "
             "the model config will record none, and inference ignores the "
             "file.")
+    # A resumed run keeps the gene-panel subsampling its run folder's
+    # params.yaml records (on or off, and its values): rank 0 reads the file
+    # before it is written again below, and every rank stops with its answer
+    if load_model:
+        panel_mismatch = (
+            _panel_subsampling_resume_mismatch(save_folder_path,
+                                               panel_subsampler)
+            if rank == 0 else None)
+        panel_mismatch = broadcast_from_rank0(panel_mismatch)
+        if panel_mismatch:
+            raise ValueError(panel_mismatch)
+    # Recorded in params.yaml with every value it uses (configs without the
+    # option are saved as they are)
+    if panel_subsampler is not None:
+        args['data'].update(panel_subsampler.as_data_keys())
 
     # Record the normalization-artifact source paths under args['data'] so they
     # are saved in the model config (allow them to be configured under 'data'
@@ -1450,7 +1593,8 @@ def train(args: dict,
                 nz_spc=nz_spc,
                 truncate_neighbors=args['data'].get('truncate_neighbors', False),
                 tokenized_seq_len_cell=args['data'].get('tokenized_seq_len_cell', None),
-                gene_panel_lookup=gene_panel_lookup)
+                gene_panel_lookup=gene_panel_lookup,
+                panel_subsampler=panel_subsampler)
             train_cell_datasets.append(cell_d)
 
     else:
@@ -1470,7 +1614,8 @@ def train(args: dict,
             nz_spc=nz_spc,
             truncate_neighbors=args['data'].get('truncate_neighbors', False),
             tokenized_seq_len_cell=args['data'].get('tokenized_seq_len_cell', None),
-            gene_panel_lookup=gene_panel_lookup)
+            gene_panel_lookup=gene_panel_lookup,
+            panel_subsampler=panel_subsampler)
 
     if isinstance(train_dataset, list):
         train_loaders = []
@@ -1487,6 +1632,9 @@ def train(args: dict,
                 num_workers=num_workers,
                 drop_last=True,
                 prefetch_factor=(4 if num_workers > 0 else None),
+                # Workers are made at every iter(), so they copy the cell
+                # dataset with its epoch (gene-panel subsampling refuses
+                # persistent workers, which would keep their first copy)
                 persistent_workers=False,
                 multiprocessing_context=multiprocessing_context,
                 mega_batch_mult_max=mega_batch_mult_max,
@@ -1506,10 +1654,24 @@ def train(args: dict,
             num_workers=num_workers,
             drop_last=True,
             prefetch_factor=(4 if num_workers > 0 else None),
+            # Workers are made at every iter(), so they copy the cell dataset
+            # with its epoch (gene-panel subsampling refuses persistent
+            # workers, which would keep their first copy)
             persistent_workers=False,
             multiprocessing_context=multiprocessing_context,
             mega_batch_mult_max=mega_batch_mult_max,
             seed=seed)
+
+    if panel_subsampler is not None:
+        # The epoch reaches the workers only because they copy the dataset
+        # when each epoch's iterator is made
+        for loader in (train_loaders if isinstance(train_dataset, list)
+                       else [train_loader]):
+            if getattr(loader, 'persistent_workers', False):
+                raise ValueError(
+                    'data.panel_subsample needs DataLoader workers that are '
+                    'made again in every epoch: persistent workers keep the '
+                    "cell dataset's first epoch.")
 
     logger.info(f"Length of train loader: {len(train_loader)}.")
     ipe = len(train_loader)
@@ -1764,12 +1926,36 @@ def train(args: dict,
 
         # Update distributed dataloader epoch
         train_sampler.set_epoch(epoch)
+        if panel_subsampler is not None:
+            # The epoch of the subsampling draws, set before the epoch's
+            # iterator makes the workers that copy the dataset
+            train_loader.dataset.set_epoch(epoch)
+            # Per-item statistics since the last log and in the epoch
+            panel_log_totals = PanelStatsTotals()
+            panel_epoch_totals = PanelStatsTotals()
 
         loss_meter = AverageMeter()
         #maskA_meter = AverageMeter()
         #maskB_meter = AverageMeter()
 
         for itr, (udata, masks_enc, masks_pred, masks_attention, pad_special_tokens) in enumerate(train_loader):
+            if panel_subsampler is not None:
+                panel_stats = udata.pop('panel_subsample_stats')
+                drawn_epochs = panel_stats[:, PANEL_STATS_EPOCH]
+                if bool((drawn_epochs != epoch).any()):
+                    raise RuntimeError(
+                        f'Gene-panel subsampling: a batch of epoch {epoch} '
+                        f'holds rows drawn for epoch(s) '
+                        f'{sorted({int(e) for e in drawn_epochs.tolist()})}: '
+                        'DataLoader workers kept an old copy of the cell '
+                        'dataset, or its set_epoch was not called before '
+                        "the epoch's iterator was made.")
+                panel_log_totals.add(panel_stats.numpy())
+                panel_epoch_totals.add(panel_stats.numpy())
+                if WORLD_RANK == 0 and itr % log_freq == 0:
+                    panel_batch_log = _panel_subsample_batch_log(
+                        udata, masks_enc, masks_pred, n_special_tokens,
+                        pad_masks_to_batch_max)
             for key, val in udata.items():
                 udata[key] = val.to(device, non_blocking=True)
             masks_enc = [u.to(device, non_blocking=True) for u in masks_enc]
@@ -2450,7 +2636,16 @@ def train(args: dict,
                     log_payload["vicreg/granularity"] = vicreg_granularity
                 if loss_cov is not None:
                     log_payload["vicreg/cov_loss"] = float(loss_cov.detach())
+                # Gene-panel subsampling: this rank's rows since the last
+                # log, and the token use of the current batch
+                if panel_subsampler is not None:
+                    log_payload.update({
+                        f'panel_subsample/{name}': value for name, value
+                        in panel_log_totals.means().items()})
+                    log_payload.update(panel_batch_log)
                 wandb.log(log_payload)
+            if panel_subsampler is not None and itr % log_freq == 0:
+                panel_log_totals.reset()
             # Mid-epoch checkpoint k after k * checkpoint_freq_iter iterations
             # of the epoch (`itr % checkpoint_freq_iter == 0` also saved one
             # after the first iteration of every epoch, a near copy of the
@@ -2467,6 +2662,9 @@ def train(args: dict,
         # -- Save Checkpoint after every epoch
         logger.info('avg. loss %.3f'
                     % _meter_average_over_ranks(loss_meter, device))
+        if panel_subsampler is not None:
+            logger.info(f'Gene-panel subsampling, epoch {epoch} (this rank): '
+                        f'{_panel_subsample_summary(panel_epoch_totals)}.')
         save_checkpoint(epoch)
 
     if use_profiler and WORLD_RANK == 0 :
