@@ -580,11 +580,12 @@ def write_run_training_genes(data_config: dict,
 
     Lists are written for runs that start from scratch. A run that resumes
     or starts from a checkpoint (`resumed`) keeps the list its folder holds,
-    with a warning if the configured list differs; without one (e.g. a run
-    started before training-gene lists), it gets none (status
-    'not_written'): its checkpoints may have trained on other data, and a
-    list written now would change how its earlier epochs and its later ones
-    are evaluated. ``make_training_gene_list.py`` of terra-reproducibility
+    with a warning if the configured list differs; without one, it keeps the
+    record its params.yaml holds ('unavailable', 'disabled' or
+    'not_written', with the reason), and a run started before training-gene
+    lists (no record) gets none (status 'not_written'): its checkpoints may
+    have trained on other data, and a list written now would change how its
+    earlier epochs and its later ones are evaluated. ``make_training_gene_list.py`` of terra-reproducibility
     adds a list to such a run folder when asked. An explicit
     `data.training_genes_file_path` is written also then. A run that starts
     from scratch in a folder that holds another list raises.
@@ -639,6 +640,14 @@ def write_run_training_genes(data_config: dict,
             logger.info('Training genes: not derived '
                         '(data.derive_training_genes: false).')
             return {'status': 'disabled'}
+        elif previous.get('status') in ('unavailable', 'disabled',
+                                        'not_written'):
+            # The run started without a list (its params.yaml says why):
+            # it keeps that record
+            logger.info(
+                'Training genes: the resumed run keeps its record '
+                f"({previous['status']}: {previous.get('reason', '')}).")
+            return dict(previous)
         else:
             reason = (
                 'the run resumes or starts from a checkpoint '

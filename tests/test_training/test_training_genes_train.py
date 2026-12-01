@@ -336,6 +336,26 @@ def test_a_resumed_run_started_without_a_list_gets_none(run_train,
         EXPRESSED)
 
 
+def test_a_resumed_run_keeps_the_record_of_its_start(run_train, tmp_path):
+    # A run on all rows (no held-out batches) with train-only norm factors:
+    # no list ('unavailable'); resumed with a config whose held-out lists
+    # would allow one, it keeps its record (it did train on those batches)
+    path = _norm_factors(tmp_path)
+    full = {'norm_factor_file_path': str(path), 'val_batch_ids': [],
+            'test_batch_ids': []}
+    with pytest.warns(UserWarning, match='does not hold out'):
+        folder, params = run_train(full)
+    record = params['data']['training_genes']
+    assert record['status'] == 'unavailable'
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        folder, params = run_train({'norm_factor_file_path': str(path)},
+                                   resume=True, epochs=2)
+    assert not _training_gene_warnings(caught)
+    assert params['data']['training_genes'] == record
+    assert not (folder / TRAINING_GENES_FILE).exists()
+
+
 def test_a_resumed_run_without_a_list_and_an_explicit_list(run_train,
                                                            tmp_path):
     folder, _ = run_train()
