@@ -788,6 +788,130 @@ def test_config_validation():
             {**ON, 'panel_subsample_min_index_genes': 9}, seq_len_cell=8)
 
 
+def test_keys_outside_the_data_section_are_refused():
+    config = {'panel_subsample_prob': 0.5, 'seed': 0,
+              'data': {**ON, 'panel_subsample_prob': 0.5,
+                       'nested': {'panel_subsample': True}},
+              'mask': {'panel_subsample': True, 'n_targets': 1},
+              'meta': {'special_tokens': ['panel_subsample'],
+                       'items': [{'panel_subsampling': 1}]}}
+    assert P.misplaced_keys(config) == [
+        'panel_subsample_prob', 'data.nested.panel_subsample',
+        'mask.panel_subsample', 'meta.items.panel_subsampling']
+    with pytest.raises(ValueError, match=r'^panel_subsample_prob, '
+                       r'data.nested.panel_subsample, mask.panel_subsample, '
+                       r'meta.items.panel_subsampling: the gene-panel '
+                       r'subsampling keys .* are read from the data section '
+                       r'only'):
+        P.check_key_placement(config)
+    # The data section's own keys, and configs without such keys, pass
+    for config in ({'data': {**ON, 'panel_subsample_typo': 1}}, {}, None,
+                   {'data': None, 'mask': {}}):
+        assert P.misplaced_keys(config) == []
+        P.check_key_placement(config)
+
+
+def test_records_of_a_terra_without_the_option():
+    # A TERRA without gene-panel subsampling ignores the keys and dumps them
+    # as given, without panel_subsample_rng: that run was not subsampled
+    keys = P.PanelSubsampler().as_data_keys()
+    old = {key: value for key, value in keys.items()
+           if key != 'panel_subsample_rng'}
+    for data in (old, {**old, 'panel_subsample_rng': None}):
+        assert P.recorded_without_subsampling(data)
+        assert P.recorded_data_keys(data) == {}
+    for data in (keys, {'panel_subsample': False}, {}, None,
+                 {'panel_subsample_prob': 0.5}):
+        assert not P.recorded_without_subsampling(data)
+    assert P.recorded_data_keys(keys) == keys
+
+
+@pytest.mark.parametrize('gt_type', ['combined', 'counts', 'rank'])
+def test_panel_dependent_normalizations(gt_type):
+    values = gt_type != 'rank'
+    corpus = {'count_count_norm_method': 'shifted_log',
+              'rank_count_norm_method': None, 'count_cell_norm_method': None}
+    assert P.panel_dependent_normalizations(corpus, gt_type) == []
+    assert P.panel_dependent_normalizations(None, gt_type) == []
+    for key, method, refused in (
+            ('count_cell_norm_method', 'read_depth', values),
+            ('count_cell_norm_method', 'gene_corrected_read_depth', values),
+            ('count_cell_norm_method', 'cell_area', False),
+            ('count_gene_norm_method', 'nonzero_mean', False),
+            ('count_gene_norm_method', 'seurat_v3', False),
+            ('count_count_norm_method', 'pflog1ppf', values),
+            ('count_count_norm_method', 'analytic_pearson_residuals', values),
+            ('rank_cell_norm_method', 'read_depth', False),
+            ('rank_cell_norm_method', 'gene_corrected_read_depth', False),
+            ('rank_gene_norm_method', 'nonzero_mean', False),
+            ('rank_count_norm_method', 'pflog1ppf', False),
+            ('rank_count_norm_method', 'shifted_log', False),
+            ('rank_count_norm_method', 'analytic_pearson_residuals', True)):
+        found = P.panel_dependent_normalizations({**corpus, key: method},
+                                                 gt_type)
+        assert found == ([f"data.{key} '{method}'"] if refused else []), (
+            key, method)
+
+
+def test_refused_normalizations_are_the_panel_dependent_ones():
+    """
+    The normalizations refused with gene-panel subsampling are exactly those
+    of TERRA's normalizers under which a gene's value (count_*) or the order
+    of a cell's genes (rank_*) differs between a full panel restricted to a
+    sub-panel (what subsampling reads) and the sub-panel normalized alone (a
+    tokenization of a smaller panel).
+    """
+    from terra.preprocessors import normalizers as N
+    rng = np.random.default_rng(5)
+    n_cells, n_genes = 40, 120
+    counts = rng.poisson(1.0, (n_cells, n_genes)).astype(np.float32)
+    counts[:, :10] += rng.poisson(6.0, (n_cells, 10)).astype(np.float32)
+    kept = np.sort(rng.choice(n_genes, 50, replace=False))
+    areas = rng.uniform(20, 80, n_cells)
+    expressed = counts[:, kept] > 0
+    methods = {
+        'read_depth': N.normalize_by_read_depth,
+        'gene_corrected_read_depth': N.normalize_by_gene_corrected_read_depth,
+        'cell_area': lambda x: N.normalize_by_cell_area(x, cell_areas=areas),
+        'shifted_log': N.normalize_by_shifted_log,
+        # frozen corpus targets, as the tokenizer reads them
+        'pflog1ppf': lambda x: N.normalize_by_pflog1ppf(
+            x, target_size=300.0, logsum_target=150.0),
+        'analytic_pearson_residuals': (
+            N.normalize_by_analytic_pearson_residuals),
+    }
+    cell_level = ('read_depth', 'gene_corrected_read_depth', 'cell_area')
+
+    def dense(y):
+        return np.asarray(y.todense() if sp.issparse(y) else y,
+                          dtype=np.float64)
+
+    def order(values, cell):
+        genes = np.flatnonzero(expressed[cell])
+        return genes[np.lexsort((genes, -values[cell, genes]))]
+
+    checked = 0
+    for method, normalize in methods.items():
+        restricted = dense(normalize(sp.csr_matrix(counts)))[:, kept]
+        alone = dense(normalize(sp.csr_matrix(counts[:, kept])))
+        level = 'cell' if method in cell_level else 'count'
+        # Values
+        differ = not np.allclose(restricted[expressed], alone[expressed],
+                                 rtol=1e-6, atol=0)
+        refused = P.panel_dependent_normalizations(
+            {f'count_{level}_norm_method': method}, 'combined')
+        assert bool(refused) == differ, (method, 'values')
+        # Order (any gt_type)
+        differ = any(not np.array_equal(order(restricted, cell),
+                                        order(alone, cell))
+                     for cell in range(n_cells))
+        refused = P.panel_dependent_normalizations(
+            {f'rank_{level}_norm_method': method}, 'rank')
+        assert bool(refused) == differ, (method, 'order')
+        checked += 1
+    assert checked == len(methods)
+
+
 def test_subsampler_settings_are_checked():
     for kwargs in ({'prob': 0}, {'min_ratio': 0}, {'max_ratio': 0.1},
                    {'max_ratio': 1.5}, {'min_index_genes': -1}):

@@ -288,14 +288,25 @@ data:
   the DataLoader workers, ranks or order, differ from epoch to epoch and are
   repeated by a resumed run. `params.yaml` records the keys and the version
   of the draws (`panel_subsample_rng`); a run resumed with other keys, or with
-  the option switched on or off, is refused.
+  the option switched on or off, is refused. A `params.yaml` with the keys but
+  without `panel_subsample_rng` was written by a TERRA without the option,
+  which trained without it: such a run resumes only with the option off.
 - **Sampler.** The length-grouped sampler sorts each epoch by the expected
   subsampled lengths, so that the trimmed masks of a batch keep most gene
   tokens.
 - **Not supported with** the `gene_panel` metatoken or a correction mechanism
   reading `gene_panel_value` (a subsampled row would carry the value of its
-  full panel), `data.sampling_strategy`, the `cell_neigh` tokenizer and
-  persistent DataLoader workers.
+  full panel), normalizations by sums over a cell's genes (for models that
+  read values: `count_cell_norm_method` `read_depth` or
+  `gene_corrected_read_depth`, `count_count_norm_method` `pflog1ppf` or
+  `analytic_pearson_residuals`; for all models: `rank_count_norm_method`
+  `analytic_pearson_residuals`), `data.sampling_strategy`, the `cell_neigh`
+  tokenizer and persistent DataLoader workers. Subsampling keeps the stored
+  values and order of the kept genes, which equal those of a smaller panel
+  only when they do not depend on the cell's other genes, as with
+  `shifted_log` values; under such normalizations every kept value or gene
+  order would carry the full panel. The keys are read from `data:` only and
+  refused elsewhere.
 - **Scope and cost.** Training rows only: inference, embedding, fine-tuning
   and evaluation always read full panels, so evaluations stay comparable
   across models. Loading costs about 10-20% more CPU time per item; GPU

@@ -11,13 +11,16 @@ the tiny model and synthetic rows of ``test_train_loop.py``:
   stop on a NaN loss without it;
 * a resumed run continues the uninterrupted one, and a resume with other
   keys (or the option switched on or off) is refused; ``params.yaml``
-  records the keys;
-* options it does not work with are refused, and a dataset whose epoch does
-  not follow the sampler's stops training.
+  records the keys; a run folder whose keys a TERRA without the option
+  recorded (no ``panel_subsample_rng``) resumes with the option off only;
+* options it does not work with are refused (also normalizations by sums
+  over a cell's genes, and keys outside the data section), and a dataset
+  whose epoch does not follow the sampler's stops training.
 """
 
 import copy
 import importlib.util
+import logging
 import math
 import os
 import warnings
@@ -317,14 +320,78 @@ def _correction(enabled):
     ({'data': {'sampling_strategy': 'rand_sampling'}},
      "sampling_strategy 'rand_sampling'"),
     ({'data': {'tokenizer_type': 'cell_neigh'}}, "tokenizer_type 'cell_neigh'"),
+    # Values normalized by sums over the cell's genes (full panel)
+    ({'data': {'count_count_norm_method': 'pflog1ppf'}},
+     "data.count_count_norm_method 'pflog1ppf' .normalized by sums over a "
+     "cell's genes"),
+    ({'data': {'count_count_norm_method': 'analytic_pearson_residuals'}},
+     "data.count_count_norm_method 'analytic_pearson_residuals'"),
+    ({'data': {'count_cell_norm_method': 'read_depth',
+               'count_count_norm_method': 'shifted_log'}},
+     "data.count_cell_norm_method 'read_depth'"),
+    ({'data': {'count_cell_norm_method': 'gene_corrected_read_depth'}},
+     "data.count_cell_norm_method 'gene_corrected_read_depth'"),
+    # A gene order by them, also for models that read no values
+    ({'data': {'rank_count_norm_method': 'analytic_pearson_residuals'},
+      'meta': {'gt_type': 'rank'}},
+     "data.rank_count_norm_method 'analytic_pearson_residuals'"),
 ], ids=['gene_panel_metatoken', 'gene_panel_correction', 'sampling_strategy',
-        'cell_neigh'])
+        'cell_neigh', 'pflog1ppf', 'pearson_values', 'read_depth', 'gcrd',
+        'pearson_order'])
 def test_refusals(run_train, overrides, match):
     with warnings.catch_warnings():
         # A model reading the gene panel without a registry warns first
         warnings.simplefilter('ignore', LegacyGenePanelWarning)
         with pytest.raises(ValueError, match=match):
             run_train(**_config({'data': ON}, overrides))
+
+
+def test_value_normalizations_of_models_without_values(run_train):
+    # gt_type 'rank' reads no values: a per-cell value normalization (a
+    # per-cell factor of the rank values keeps the order) is accepted
+    result = run_train(**_config(RECIPE, {
+        'data': {**ON, 'count_count_norm_method': 'pflog1ppf',
+                 'rank_cell_norm_method': 'read_depth'},
+        'meta': {'gt_type': 'rank'}, 'optimization': {'epochs': 1}}))
+    assert len(result['logged']) == ITERATIONS_PER_EPOCH
+    assert result['logged'][0]['panel_subsample/applied'] == 1.0
+
+
+@pytest.mark.parametrize('section', ['mask', 'meta', 'optimization'])
+def test_keys_outside_the_data_section_are_refused(run_train, section):
+    # A switch outside data: would otherwise train without subsampling
+    with pytest.raises(ValueError, match=f'^{section}.panel_subsample: the '
+                       'gene-panel subsampling keys .* are read from the data '
+                       'section only'):
+        run_train(**{section: {'panel_subsample': True}})
+
+
+def test_resume_of_a_run_that_ignored_the_keys(run_train, tmp_path, caplog):
+    # A TERRA without gene-panel subsampling, given a config with the keys,
+    # trains without subsampling and dumps the keys as given, without
+    # panel_subsample_rng
+    compact = _compact()
+    run_train(dataset=compact,
+              **_config(RECIPE, {'optimization': {'epochs': 1}}))
+    path = tmp_path / 'run' / 'params.yaml'
+    params = yaml.safe_load(path.read_text())
+    params['data'].update(ON)
+    path.write_text(yaml.dump(params))
+    resume = {'state': {'load_checkpoint': True},
+              'optimization': {'epochs': 2}}
+    # On: refused, with the reason and what works
+    with pytest.raises(ValueError, match='sets data.panel_subsample: true '
+                       'without data.panel_subsample_rng: a TERRA without '
+                       'gene-panel subsampling wrote it.*Resume it with '
+                       'data.panel_subsample: false'):
+        run_train(dataset=compact, **_config(RECIPE, resume, {'data': ON}))
+    # Off: resumes (as the run was trained), with a warning
+    with caplog.at_level(logging.WARNING, logger='terra.training.train'):
+        result = run_train(dataset=compact, **_config(RECIPE, resume))
+    assert len(result['logged']) == ITERATIONS_PER_EPOCH
+    assert any('without data.panel_subsample_rng' in record.getMessage()
+               and 'The run resumes without it' in record.getMessage()
+               for record in caplog.records)
 
 
 def test_disabled_gene_panel_correction_is_accepted(run_train):

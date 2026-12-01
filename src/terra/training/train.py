@@ -54,8 +54,9 @@ from terra.datasets.cell_datasets import (
     init_cell_dataset, rank_special_value_offset)
 from terra.datasets.dataloaders import init_dataloader_and_sampler
 from terra.datasets.panel_subsampling import (
-    EPOCH as PANEL_STATS_EPOCH, PanelStatsTotals,
-    panel_subsampler_from_config, recorded_data_keys)
+    EPOCH as PANEL_STATS_EPOCH, PanelStatsTotals, check_key_placement,
+    panel_dependent_normalizations, panel_subsampler_from_config,
+    recorded_data_keys, recorded_without_subsampling)
 from terra.datasets.special_values import (
     RANK_REGISTRY_MESSAGE, SPECIAL_VALUE_NAMES, check_dataset_registry,
     check_gene_panel_label_range, check_special_value_range,
@@ -465,6 +466,14 @@ def _check_panel_subsampling(args: dict,
             "the gene panel as a model input (the 'gene_panel' metatoken, or "
             'an enabled correction mechanism reading gene_panel_value): a '
             'subsampled row would carry the value of its full panel')
+    norms = panel_dependent_normalizations(
+        args.get('data'), (args.get('meta') or {}).get('gt_type'))
+    if norms:
+        unsupported.append(
+            f"{', '.join(norms)} (normalized by sums over a cell's genes: "
+            'each kept value or gene order of a subsampled row would carry '
+            'its full panel; use per-gene normalizations such as '
+            'shifted_log)')
     if unsupported:
         raise ValueError('data.panel_subsample is not supported with '
                          + '; '.join(unsupported) + '.')
@@ -481,8 +490,10 @@ def _panel_subsampling_resume_mismatch(run_folder: str,
     """
     The error of a resumed run whose gene-panel subsampling (on, off and the
     values of `data.panel_subsample*`) differs from the one its run folder's
-    `params.yaml` records (off for runs started before the option existed),
-    or `None`. A folder without a readable `params.yaml` is not checked.
+    `params.yaml` records (off for runs started before the option existed,
+    and for a record that a TERRA without the option wrote from a config with
+    the keys), or `None`. A folder without a readable `params.yaml` is not
+    checked.
     """
     path = os.path.join(run_folder, 'params.yaml')
     if not os.path.isfile(path):
@@ -495,12 +506,29 @@ def _panel_subsampling_resume_mismatch(run_folder: str,
             f"Could not read '{path}' ({type(e).__name__}), so the gene-panel "
             "subsampling of the run is not checked against this run's.")
         return None
-    before = recorded_data_keys(recorded.get('data')
-                                if isinstance(recorded, dict) else None)
+    recorded_data = (recorded.get('data') if isinstance(recorded, dict)
+                     else None)
+    before = recorded_data_keys(recorded_data)
     now = (panel_subsampler.as_data_keys() if panel_subsampler is not None
            else {})
+    # A TERRA without the option dumped the keys of its config (without
+    # panel_subsample_rng) and trained without subsampling
+    ignored = recorded_without_subsampling(recorded_data)
     if before == now:
+        if ignored:
+            logger.warning(
+                f"'{path}' sets data.panel_subsample: true without "
+                'data.panel_subsample_rng: a TERRA without gene-panel '
+                'subsampling wrote it, which ignored the keys and trained '
+                'without subsampling. The run resumes without it.')
         return None
+    if ignored:
+        return (f"'{path}' sets data.panel_subsample: true without "
+                'data.panel_subsample_rng: a TERRA without gene-panel '
+                'subsampling wrote it, which ignored the panel_subsample keys '
+                'and trained the run without subsampling. Resume it with '
+                'data.panel_subsample: false (or without the keys), or train '
+                'into a new folder.')
 
     def describe(keys):
         if not keys:
@@ -652,7 +680,9 @@ def train(args: dict,
         mega_batch_mult_max = 1000
     # Gene-panel subsampling of the training rows (opt-in,
     # data.panel_subsample; None when off). Its keys are checked also when
-    # it is off (only their names), so a misspelt key cannot go unnoticed
+    # it is off (only their names), so a misspelt key, or one outside the
+    # data section, cannot go unnoticed
+    check_key_placement(args)
     panel_subsampler = panel_subsampler_from_config(
         args['data'], seed=seed, seq_len_cell=seq_len_cell)
 

@@ -25,6 +25,13 @@ model sees the same cells with different gene panels during training:
   to the index cells (`mask.sample_segments`) empties the targets of the
   batch and stops training on a NaN loss.
 
+Premise: a kept gene keeps its stored value and its place among the kept
+genes. That is the input of the sub-panel only if a gene's value and the
+order of a cell's genes do not depend on the cell's other genes, as with the
+corpus settings (shifted_log values, per-gene rank keys). Normalizations by
+sums over a cell's genes would leave the size of the full panel in every kept
+value or position, so they are refused (`panel_dependent_normalizations`).
+
 Randomness: every draw is a SplitMix64 hash of (seed, epoch, row[, token id])
 compared with a 53-bit integer threshold (`RNG_VERSION`). The draws depend on
 the run seed, the epoch, the row's position in the training split and the
@@ -64,8 +71,19 @@ CONFIG_KEYS = ('panel_subsample', 'panel_subsample_prob',
                'panel_subsample_min_ratio', 'panel_subsample_max_ratio',
                'panel_subsample_min_index_genes', 'panel_subsample_rng')
 # Keys of the data section that start with this and are not CONFIG_KEYS are
-# refused as misspelt (e.g. panel_subsampling, panel_subsample_probability)
+# refused as misspelt (e.g. panel_subsampling, panel_subsample_probability),
+# and so are keys that start with it outside the data section
 _KEY_PREFIX = 'panel_subsampl'
+# Normalizations (data keys and values) under which a cell's stored values
+# (read by models with a gt_type other than 'rank') or the order of its genes
+# depend on its other genes: `panel_dependent_normalizations`
+PANEL_DEPENDENT_VALUE_NORMS = {
+    'count_cell_norm_method': ('read_depth', 'gene_corrected_read_depth'),
+    'count_count_norm_method': ('pflog1ppf', 'analytic_pearson_residuals'),
+}
+PANEL_DEPENDENT_ORDER_NORMS = {
+    'rank_count_norm_method': ('analytic_pearson_residuals',),
+}
 DEFAULTS = {'panel_subsample_prob': 0.5,
             'panel_subsample_min_ratio': 0.25,
             'panel_subsample_max_ratio': 1.0,
@@ -599,16 +617,104 @@ def panel_subsampler_from_config(data: dict | None,
                            min_index_genes=min_index_genes)
 
 
+def misplaced_keys(config: dict | None) -> list[str]:
+    """
+    Keys of a model config named like the gene-panel subsampling keys (they
+    start with ``panel_subsampl``) outside its data section, as dotted paths
+    (e.g. 'mask.panel_subsample'): `train()` reads the keys from the data
+    section only and would ignore them there.
+    """
+    found = []
+
+    def visit(node, path):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                name = f'{path}.{key}' if path else str(key)
+                if (isinstance(key, str) and key.startswith(_KEY_PREFIX)
+                        and path != 'data'):
+                    found.append(name)
+                visit(value, name)
+        elif isinstance(node, (list, tuple)):
+            for value in node:
+                visit(value, path)
+
+    visit(config if isinstance(config, dict) else {}, '')
+    return found
+
+
+def check_key_placement(config: dict | None) -> None:
+    """
+    Raise a ValueError naming the gene-panel subsampling keys of a model
+    config that are outside its data section (`misplaced_keys`). Only key
+    names are read.
+    """
+    misplaced = misplaced_keys(config)
+    if misplaced:
+        raise ValueError(
+            f"{', '.join(misplaced)}: the gene-panel subsampling keys "
+            f"({', '.join(CONFIG_KEYS)}) are read from the data section "
+            'only, so train() would ignore '
+            f"{'this key' if len(misplaced) == 1 else 'these keys'}. Set "
+            'them under data:.')
+
+
+def panel_dependent_normalizations(data: dict | None,
+                                   gt_type: str | None) -> list[str]:
+    """
+    The tokenizer settings of a model config's data section ('data.<key>
+    <value>' items) under which a subsampled row is not the input of its
+    sub-panel; empty if there are none.
+
+    A kept gene keeps its stored value and its place among the kept genes.
+    A tokenization with the sub-panel gives the same only if a gene's value
+    and the order of a cell's genes do not depend on the cell's other genes.
+    Normalizations by sums over the cell's genes break that, and every kept
+    value or position would carry the size of the full panel:
+    count_cell_norm_method read_depth or gene_corrected_read_depth and
+    count_count_norm_method pflog1ppf or analytic_pearson_residuals (the
+    values, read unless `gt_type` is 'rank'), and rank_count_norm_method
+    analytic_pearson_residuals (the order: which genes are read and their
+    positions). Per-cell factors of the rank values (read_depth,
+    gene_corrected_read_depth, cell_area, pflog1ppf) keep a cell's order;
+    cell_area does not depend on genes; per-gene factors (mean,
+    nonzero_mean, seurat_v3) are the same for every cell; shifted_log works
+    value by value.
+    """
+    data = data if isinstance(data, dict) else {}
+    norms = dict(PANEL_DEPENDENT_ORDER_NORMS)
+    if gt_type != 'rank':
+        norms = {**PANEL_DEPENDENT_VALUE_NORMS, **norms}
+    return [f"data.{key} '{data.get(key)}'"
+            for key, methods in sorted(norms.items())
+            if data.get(key) in methods]
+
+
+def recorded_without_subsampling(data: dict | None) -> bool:
+    """
+    Whether a run's data section (e.g. of its `params.yaml`) sets
+    ``panel_subsample`` true but has no ``panel_subsample_rng``. `train()`
+    records the rng whenever it subsamples, so a TERRA without gene-panel
+    subsampling wrote it: that TERRA ignored the keys and trained without
+    subsampling.
+    """
+    data = data if isinstance(data, dict) else {}
+    switch = data.get('panel_subsample')
+    return bool(_is_bool(switch) and switch
+                and data.get('panel_subsample_rng') is None)
+
+
 def recorded_data_keys(data: dict | None) -> dict:
     """
     The gene-panel subsampling a run's data section (e.g. of its
     `params.yaml`) records: its `CONFIG_KEYS` if ``panel_subsample`` is true
-    there, else {} (off, also for runs started before the option existed).
-    Equals `PanelSubsampler.as_data_keys()` of the run's subsampler.
+    there, else {} (off, also for runs started before the option existed and
+    for records that a TERRA without the option wrote from a config with the
+    keys: `recorded_without_subsampling`). Equals
+    `PanelSubsampler.as_data_keys()` of the run's subsampler.
     """
     data = data if isinstance(data, dict) else {}
     switch = data.get('panel_subsample')
-    if not (_is_bool(switch) and switch):
+    if not (_is_bool(switch) and switch) or recorded_without_subsampling(data):
         return {}
     return {key: data[key] for key in CONFIG_KEYS if key in data}
 
