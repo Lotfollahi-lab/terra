@@ -1250,10 +1250,14 @@ def train(args: dict,
     # params.yaml records it, and inference leaves the other genes out by
     # default. Without a list training continues (a warning says why) and
     # inference uses all genes. Every rank checks a list the run folder
-    # already holds (a resumed run never changes its list).
+    # already holds (a resumed run never changes its list). A run that
+    # resumes or starts from a checkpoint gets no new list (status
+    # 'not_written'): a run started before training-gene lists keeps being
+    # evaluated with all genes unless a list is added when asked
+    # (terra-reproducibility make_training_gene_list.py).
     args['data']['training_genes'] = write_run_training_genes(
         args['data'], token_dict, train_dataset, save_folder_path,
-        write=(rank == 0))
+        write=(rank == 0), resumed=bool(load_model))
 
     # Store config file with model
     if rank==0:

@@ -157,12 +157,25 @@ class TrainingGenes:
         return lut
 
 
+LIST_FORMATS = (f"a '{TRAINING_GENES_FORMAT}' JSON file (e.g. a run folder's "
+                f"{TRAINING_GENES_FILE}) or a text file with one Ensembl id "
+                "per line")
+
+
 def _genes_of_text(path: Path) -> list[str]:
     genes = []
-    for line in path.read_text(encoding='utf-8').splitlines():
+    for number, line in enumerate(
+            path.read_text(encoding='utf-8').splitlines(), start=1):
         line = line.split('#', 1)[0].strip()
-        if line:
-            genes.append(line)
+        if not line:
+            continue
+        if any(char.isspace() or char in ',;' for char in line):
+            # e.g. a CSV or TSV such as a norm factor file
+            raise ValueError(
+                f"'{path}' is not a training-gene list: line {number} "
+                f"({line[:60]!r}) holds more than one field. A training-gene "
+                f"list is {LIST_FORMATS}.")
+        genes.append(line)
     return genes
 
 
@@ -178,8 +191,9 @@ def read_training_genes(path: Path | str,
     FileNotFoundError:
         If the file does not exist.
     ValueError:
-        For an unknown format, a JSON file whose genes do not have its
-        recorded ``genes_sha256`` (an edited list), or an empty list.
+        For an unknown format (e.g. a CSV or TSV: a text line with more than
+        one field), a JSON file whose genes do not have its recorded
+        ``genes_sha256`` (an edited list), or an empty list.
     """
     path = Path(path)
     if not path.is_file():
@@ -215,6 +229,35 @@ def read_training_genes(path: Path | str,
         raise ValueError(f"The training-gene list '{path}' is empty.")
     return TrainingGenes(genes=frozenset(genes), sha256=sha256,
                          path=str(path), source=source, record=record)
+
+
+def check_training_genes(training_genes: TrainingGenes, vocabulary) -> None:
+    """
+    Raise when a training-gene list holds no gene of a model's vocabulary
+    (e.g. a file of another model or format): inference would leave out
+    every gene. Entries outside the vocabulary are otherwise ignored.
+
+    Parameters
+    ----------
+    training_genes:
+        The list.
+    vocabulary:
+        The model's vocabulary genes (``vocabulary_gene_ids(token_dict)``).
+    """
+    inside = training_genes.genes & frozenset(vocabulary)
+    if not inside:
+        shown = sorted(training_genes.genes)[:3]
+        raise ValueError(
+            f"The training-gene list '{training_genes.path}' "
+            f"({training_genes.n_genes:,} entries, e.g. {shown}) holds no "
+            "gene of the model's vocabulary: it would leave out every gene. "
+            f"A training-gene list is {LIST_FORMATS}, of the model's genes.")
+    outside = training_genes.n_genes - len(inside)
+    if outside:
+        logger.info(
+            f"Training genes: {outside:,} of the {training_genes.n_genes:,} "
+            f"entries of '{training_genes.path}' are not in the model's "
+            'vocabulary (ignored).')
 
 
 def _without_none(value):
@@ -333,7 +376,10 @@ def derive_training_genes(norm_factor_file_path: Path | str,
         The vocabulary genes (``vocabulary_gene_ids(token_dict)``).
     heldout_batch_ids:
         Batches the model did not train on (``data.val_batch_ids`` and
-        ``data.test_batch_ids``): the record must have excluded them all.
+        ``data.test_batch_ids``): the record must have excluded exactly them
+        (a held-out batch counted in the norm factors would add its genes,
+        and an excluded batch the model trains on would leave its genes
+        out).
     n_training_rows:
         Number of training rows (cells), compared with the record's number
         of cells; `None` if unknown (e.g. epoch splits).
@@ -380,13 +426,26 @@ def derive_training_genes(norm_factor_file_path: Path | str,
     heldout = sorted({str(b) for b in heldout_batch_ids or ()})
     excluded = sorted(str(b) for b in (record or {}).get(
         'excluded_batch_ids', []) or [])
-    if record is not None and heldout:
+    if record is not None:
         missing = sorted(set(heldout) - set(excluded))
         if missing:
             raise TrainingGenesUnavailable(
                 f"the norm factors '{path}' include cells of {len(missing)} "
                 f"batches the model did not train on (e.g. {missing[:5]}): "
                 "their genes would count as trained")
+        # The other direction: batches the norm factors leave out but the
+        # model trains on (e.g. a run on all cells with train-only norm
+        # factors), whose genes would be missing from the list
+        extra = sorted(set(excluded) - set(heldout))
+        if extra:
+            raise TrainingGenesUnavailable(
+                f"the norm factors '{path}' leave out {len(extra)} batches "
+                "that the model does not hold out (data.val_batch_ids / "
+                f"data.test_batch_ids; e.g. {extra[:5]}): it may train on "
+                "them, and genes expressed only there would be missing from "
+                "the list. List them as held out if the run's split leaves "
+                "them out (e.g. a precomputed split), or use norm factors of "
+                "the run's training cells or an explicit list")
     elif heldout:
         raise TrainingGenesUnavailable(
             f"the norm factors '{path}' have no record of the batches they "
@@ -403,12 +462,15 @@ def derive_training_genes(norm_factor_file_path: Path | str,
         if int(n_training_rows) < int(n_cells):
             notes.append(
                 f'The model trains on {int(n_training_rows):,} of the '
-                f'{int(n_cells):,} cells of the norm factors, so the list may '
-                'hold genes it never saw.')
-    elif n_training_rows is None:
-        notes.append('The number of training rows is not known (epoch '
-                     'splits); the list covers the cells of the norm '
-                     'factors.')
+                f'{int(n_cells):,} cells of the norm factors (e.g. a '
+                'subsampled split), so the list may hold genes it never '
+                'saw.')
+    elif n_training_rows is None and n_cells is not None:
+        notes.append(
+            f'The number of training rows was not compared with the '
+            f'{int(n_cells):,} cells of the norm factors (it was not given, '
+            'e.g. epoch splits); the list covers the cells of the norm '
+            'factors.')
     if record is None:
         notes.append(f"No record of the norm factors; column '{column}' "
                      'covers every cell of the file.')
@@ -477,11 +539,34 @@ def _heldout_batch_ids(data_config: dict) -> list[str]:
                    for b in (data_config.get(key) or [])})
 
 
+MAKE_LIST_TOOL = ('terra-reproducibility '
+                  'analysis/data_preparation/make_training_gene_list.py')
+
+
+def _run_folder_record(run_folder: Path | str) -> dict:
+    """
+    ``data.training_genes`` of the run folder's ``params.yaml`` (written
+    when the run started; {} without one).
+    """
+    import yaml
+    path = Path(run_folder) / 'params.yaml'
+    if not path.is_file():
+        return {}
+    try:
+        with open(path, encoding='utf-8') as f:
+            params = yaml.safe_load(f) or {}
+    except (OSError, yaml.YAMLError):
+        return {}
+    record = (params.get('data') or {}).get('training_genes')
+    return record if isinstance(record, dict) else {}
+
+
 def write_run_training_genes(data_config: dict,
                              token_dict: dict,
                              train_dataset,
                              run_folder: Path | str,
-                             write: bool = True) -> dict:
+                             write: bool = True,
+                             resumed: bool = False) -> dict:
     """
     The training-gene list of a training run: written into the run folder
     (``training_genes.json``) by ``train()``, which records the returned dict
@@ -491,8 +576,18 @@ def write_run_training_genes(data_config: dict,
     list) if set, else derived from `data.norm_factor_file_path`
     (`derive_training_genes`) unless `data.derive_training_genes` is false.
     A list that cannot be derived is not a failure: training continues with
-    a warning, and inference then uses all genes. A run folder that already
-    holds a list (a resumed run) keeps it; another list raises.
+    a warning, and inference then uses all genes.
+
+    Lists are written for runs that start from scratch. A run that resumes
+    or starts from a checkpoint (`resumed`) keeps the list its folder holds,
+    with a warning if the configured list differs; without one (e.g. a run
+    started before training-gene lists), it gets none (status
+    'not_written'): its checkpoints may have trained on other data, and a
+    list written now would change how its earlier epochs and its later ones
+    are evaluated. ``make_training_gene_list.py`` of terra-reproducibility
+    adds a list to such a run folder when asked. An explicit
+    `data.training_genes_file_path` is written also then. A run that starts
+    from scratch in a folder that holds another list raises.
 
     Parameters
     ----------
@@ -507,18 +602,24 @@ def write_run_training_genes(data_config: dict,
         The run folder.
     write:
         Write the file (rank 0); other ranks only check.
+    resumed:
+        The run resumes or starts from a checkpoint
+        (`state.load_checkpoint`, or a preemption resume).
 
     Returns
     ----------
     record:
         {'status': 'written', 'file', 'path', 'sha256', 'n_genes', 'source',
-        ...}, {'status': 'unavailable', 'reason'} or {'status': 'disabled'}.
+        ...}, {'status': 'unavailable', 'reason'}, {'status': 'not_written',
+        'reason'} or {'status': 'disabled'}.
 
     Raises
     ----------
     ValueError:
         For an explicit list that cannot be read or holds no vocabulary
-        gene, and for a run folder holding another list.
+        gene, for a run started from scratch in a folder holding another
+        list, and for a resumed run whose params.yaml records a list that
+        its folder no longer holds and that cannot be derived again.
     """
     run_path = Path(run_folder) / TRAINING_GENES_FILE
     existing = read_training_genes(run_path, source='model_folder') if (
@@ -526,6 +627,33 @@ def write_run_training_genes(data_config: dict,
     vocabulary = vocabulary_gene_ids(token_dict)
     explicit = data_config.get('training_genes_file_path')
     norm_factor_file_path = data_config.get('norm_factor_file_path')
+    disabled = data_config.get('derive_training_genes', True) is False
+    # A resumed run whose folder lost the list its params.yaml records: the
+    # list is derived again and must be that list
+    restore_sha256 = None
+    if existing is None and resumed and not explicit:
+        previous = _run_folder_record(run_folder)
+        if previous.get('status') == 'written' and previous.get('sha256'):
+            restore_sha256 = str(previous['sha256'])
+        elif disabled:
+            logger.info('Training genes: not derived '
+                        '(data.derive_training_genes: false).')
+            return {'status': 'disabled'}
+        else:
+            reason = (
+                'the run resumes or starts from a checkpoint '
+                '(state.load_checkpoint) and its folder holds no '
+                f'{TRAINING_GENES_FILE} (e.g. a run started before '
+                'training-gene lists): train() writes lists only for runs it '
+                'starts from scratch, as a list written now would change how '
+                'the run is evaluated from this epoch on. Add one with '
+                f'{MAKE_LIST_TOOL} if wanted; until then inference uses all '
+                'genes')
+            if write:
+                warnings.warn(f'No training-gene list: {reason}.',
+                              UserWarning, stacklevel=2)
+            return {'status': 'not_written', 'reason': reason}
+
     genes = source = None
     if explicit:
         listed = read_training_genes(explicit)
@@ -544,16 +672,31 @@ def write_run_training_genes(data_config: dict,
         source = {'method': 'explicit', 'file_path': str(Path(explicit)
                                                          .resolve()),
                   'file_sha256': listed.sha256}
-    elif data_config.get('derive_training_genes', True) is False:
-        record = {'status': 'disabled'}
+    elif disabled:
+        if restore_sha256:
+            raise ValueError(
+                "The run folder's params.yaml records the training-gene list "
+                f"{restore_sha256[:12]}, but the folder has no "
+                f"{TRAINING_GENES_FILE} and data.derive_training_genes is "
+                'false. Restore the file (e.g. from a copy of the model '
+                'folder).')
         if existing is not None:
+            if resumed:
+                warnings.warn(
+                    'Training genes: data.derive_training_genes is false, but '
+                    f"the run folder holds '{run_path}' "
+                    f'({existing.n_genes:,} genes), which the resumed run '
+                    'keeps.', UserWarning, stacklevel=2)
+                return _written_record(existing, run_path,
+                                       existing.record.get('source') or {})
             raise ValueError(
                 f"The run folder holds '{run_path}', but "
                 "data.derive_training_genes is false: a run never changes its "
-                "training-gene list. Remove the setting to resume.")
+                "training-gene list. Remove the setting to resume, or train "
+                "into a new folder.")
         logger.info('Training genes: not derived '
                     '(data.derive_training_genes: false).')
-        return record
+        return {'status': 'disabled'}
     elif not norm_factor_file_path:
         reason = ('no norm factor file (data.norm_factor_file_path) to '
                   'derive the training genes from')
@@ -581,6 +724,13 @@ def write_run_training_genes(data_config: dict,
                 stacklevel=2)
             return _written_record(existing, run_path,
                                    existing.record.get('source') or {})
+        if restore_sha256:
+            raise ValueError(
+                "The run folder's params.yaml records the training-gene list "
+                f"{restore_sha256[:12]}, but the folder has no "
+                f"{TRAINING_GENES_FILE}, and it cannot be derived again "
+                f"({reason}). Restore the file (e.g. from a copy of the model "
+                'folder).')
         if norm_factor_file_path or explicit:
             warnings.warn(
                 f'No training-gene list: {reason}. The model will use all '
@@ -590,8 +740,27 @@ def write_run_training_genes(data_config: dict,
         return {'status': 'unavailable', 'reason': reason}
 
     sha256 = genes_sha256(genes)
+    if restore_sha256 and sha256 != restore_sha256:
+        raise ValueError(
+            "The run folder's params.yaml records the training-gene list "
+            f"{restore_sha256[:12]}, but the folder has no "
+            f"{TRAINING_GENES_FILE}, and the list derived now has sha256 "
+            f'{sha256[:12]}. Restore the file (e.g. from a copy of the model '
+            'folder).')
     if existing is not None:
         if existing.sha256 != sha256:
+            if resumed:
+                # The list the folder holds (written when the run started,
+                # or added later) is kept: training does not read it
+                warnings.warn(
+                    f"Training genes: the run folder's '{run_path}' "
+                    f'({existing.n_genes:,} genes, sha256 '
+                    f'{existing.sha256[:12]}) is kept; the configured list '
+                    f'has {len(genes):,} genes (sha256 {sha256[:12]}). A run '
+                    'never changes its training-gene list.', UserWarning,
+                    stacklevel=2)
+                return _written_record(existing, run_path,
+                                       existing.record.get('source') or {})
             raise ValueError(
                 f"The run folder holds the training-gene list '{run_path}' "
                 f"({existing.n_genes:,} genes, sha256 {existing.sha256[:12]}),"
@@ -607,14 +776,22 @@ def write_run_training_genes(data_config: dict,
             run_path, genes, source, token_dict=token_dict,
             created_by=f'terra {_terra_version()} train()')
         n_cells = source.get('n_training_cells')
+        if source['method'] == 'norm_factors':
+            origin = ('expressed in >= 1 '
+                      + (f'of {n_cells:,} ' if n_cells is not None else '')
+                      + 'training cells; '
+                      + str(source.get('norm_factor_file_path')))
+        else:
+            origin = f"explicit list {source.get('file_path')}"
         logger.info(
             f'Training genes: {len(genes):,} of {len(vocabulary):,} '
-            'vocabulary genes ('
-            + (f'expressed in >= 1 of {n_cells:,} training cells; '
-               f"{source.get('norm_factor_file_path')}"
-               if source['method'] == 'norm_factors'
-               else f"explicit list {source.get('file_path')}")
-            + f') -> {run_path}.')
+            f'vocabulary genes ({origin}) -> {run_path}.')
+        if resumed and explicit:
+            warnings.warn(
+                f"Training genes: the explicit list '{explicit}' is written "
+                f'into the folder of a resumed run ({run_path}): inference '
+                'uses it from now on, also for the epochs trained before.',
+                UserWarning, stacklevel=2)
     else:
         content = {'source': source}
     return _written_record(
@@ -716,11 +893,21 @@ def resolve_training_genes(training_genes,
                     f"model was trained with ({recorded_sha[:12]}). Copy the "
                     f"training run's {TRAINING_GENES_FILE}, or pass "
                     "training_genes=None (all genes) or a list file.")
-            if not recorded_sha:
+            status = record.get('status')
+            if status in ('unavailable', 'disabled'):
+                # e.g. added with make_training_gene_list.py --force
+                warnings.warn(
+                    f"The model folder holds '{folder_file}' "
+                    f'({listed.n_genes:,} genes), but the model config '
+                    'records that training wrote no training-gene list '
+                    f"({status}: {record.get('reason') or status}); the "
+                    "folder's list is applied. Pass training_genes=None to "
+                    'use all genes.', UserWarning, stacklevel=2)
+            elif not recorded_sha:
                 logger.info(
                     f"Training genes: '{folder_file}' ({listed.n_genes:,} "
                     'genes); the model config records no list to check it '
-                    'against.')
+                    'against (e.g. a list added to the run folder later).')
             return listed, ''
         if recorded_sha:
             recorded_path = record.get('path')
@@ -741,7 +928,8 @@ def resolve_training_genes(training_genes,
                 f"Copy {TRAINING_GENES_FILE} from the training run folder "
                 'into the model folder, or pass training_genes=None (all '
                 'genes) or a list file.')
-        if record.get('status') in ('unavailable', 'disabled'):
+        if record.get('status') in ('unavailable', 'disabled',
+                                    'not_written'):
             detail = record.get('reason') or record['status']
             return None, (f'the model was trained without a training-gene '
                           f'list ({detail}): all genes are used')
@@ -873,7 +1061,8 @@ class GeneExclusionReport:
             'window', 'seq_len_cell', 'n_rows', 'n_read_segments',
             'n_read_segments_changed', 'n_read_segments_short',
             'mean_genes_per_read_window_before',
-            'mean_genes_per_read_window_after') if key in scan}
+            'mean_genes_per_read_window_after', 'n_rows_cell_emptied',
+            'n_rows_all_emptied') if key in scan}
         return cls._of_list(
             training_genes, stage='dataset',
             gene_set='genes stored for the cells (index-cell segments)',
@@ -909,7 +1098,35 @@ class GeneExclusionReport:
                 f"{int(self.segments['seq_len_cell'])} training genes; there "
                 'the input holds fewer genes than a tokenization with the '
                 'training genes only.')
+        emptied = int(self.segments.get('n_rows_cell_emptied', 0))
+        if emptied:
+            message += (
+                f" {emptied:,} of {int(self.segments.get('n_rows', 0)):,} "
+                'cells keep no gene in their own segment (all the genes '
+                'stored for them are excluded), so their cell embeddings are '
+                'empty')
+            all_emptied = int(self.segments.get('n_rows_all_emptied', 0))
+            if all_emptied:
+                message += (
+                    f'; {all_emptied:,} keep no gene in any segment the model '
+                    'reads, so all their embeddings are zero')
+            message += '.'
         return message
+
+    def check_genes_left(self) -> None:
+        """
+        Raise when the list leaves out every gene of the dataset: the model
+        would be given no gene (e.g. a list of another model, or of another
+        gene id type).
+        """
+        if (self.applied and self.n_dataset_genes
+                and self.n_excluded_genes >= self.n_dataset_genes):
+            raise ValueError(
+                f'The training-gene list {self.list_path!r} '
+                f'({self.n_training_genes:,} genes) leaves out all '
+                f'{self.n_dataset_genes:,} genes of this dataset, so the model '
+                'would be given no gene. Check that the list belongs to this '
+                'model, or pass training_genes=None (all genes).')
 
     def warn(self, full_list: str, stacklevel: int = 3) -> None:
         """Warn (UserWarning) and log the full list at INFO, if N > 0."""
@@ -1049,5 +1266,6 @@ def excluded_training_genes(adata,
         return GeneExclusionReport.not_applied(reason, stage='tokenizer')
     with open(Path(model_folder_path) / 'token_dictionary.pkl', 'rb') as f:
         token_dict = pickle.load(f)
-    return GeneExclusionReport.from_adata(adata, listed,
-                                          vocabulary_gene_ids(token_dict))
+    vocabulary = vocabulary_gene_ids(token_dict)
+    check_training_genes(listed, vocabulary)
+    return GeneExclusionReport.from_adata(adata, listed, vocabulary)

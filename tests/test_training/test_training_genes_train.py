@@ -144,10 +144,13 @@ def run_train(tmp_path, monkeypatch):
         pickle.dump({(gene(i) if i in GENE_IDS else f't{i}'): i
                      for i in range(VOCAB)}, f)
 
-    def run(data=None, dataset=None, folder='run'):
+    def run(data=None, dataset=None, folder='run', resume=False, epochs=1):
         folder = tmp_path / folder
         folder.mkdir(exist_ok=True)
         args = _args(folder, str(token_dict_path), data or {})
+        # A resume reads <folder>/terra-latest.pth.tar
+        args['state']['load_checkpoint'] = resume
+        args['optimization']['epochs'] = epochs
         T.train(args, train_dataset=_dataset() if dataset is None else dataset,
                 save_folder_path=str(folder), LOCAL_RANK=0, WORLD_RANK=0)
         with open(folder / 'params.yaml') as f:
@@ -274,3 +277,95 @@ def test_a_resumed_run_keeps_its_list(run_train, tmp_path):
     with pytest.raises(ValueError, match='never changes its training-gene'):
         run_train({'training_genes_file_path': str(tmp_path / 'other.txt')})
     assert (folder / TRAINING_GENES_FILE).read_bytes() == written
+
+
+def _drop_params_record(folder):
+    """params.yaml as a TERRA before training-gene lists wrote it."""
+    with open(folder / 'params.yaml') as f:
+        params = yaml.safe_load(f)
+    params['data'].pop('training_genes', None)
+    with open(folder / 'params.yaml', 'w') as f:
+        yaml.dump(params, f)
+
+
+def test_a_resumed_run_started_without_a_list_gets_none(run_train,
+                                                        tmp_path):
+    from terra.tokenizers.training_genes import (resolve_training_genes,
+                                                 write_training_genes)
+    path = _norm_factors(tmp_path)
+    # A run started before training-gene lists (its params.yaml has no
+    # record), resumed with a config that names the train-only norm factors
+    folder, _ = run_train()
+    _drop_params_record(folder)
+    with pytest.warns(UserWarning, match='No training-gene list: the run '
+                                         'resumes or starts from a '
+                                         'checkpoint'):
+        folder, params = run_train({'norm_factor_file_path': str(path)},
+                                   resume=True, epochs=2)
+    assert not (folder / TRAINING_GENES_FILE).exists()
+    record = params['data']['training_genes']
+    assert record['status'] == 'not_written'
+    assert 'make_training_gene_list.py' in record['reason']
+    assert (folder / 'terra-ep1.pth.tar').exists()
+    # inference keeps using all genes
+    assert resolve_training_genes('auto', folder, params)[0] is None
+    # A list added to the run folder (make_training_gene_list.py) is kept
+    # by the next resume, and inference applies it
+    write_training_genes(folder / TRAINING_GENES_FILE, EXPRESSED, {
+        'method': 'norm_factors', 'norm_factor_file_path': str(path)})
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        folder, params = run_train({'norm_factor_file_path': str(path)},
+                                   resume=True, epochs=3)
+    assert not _training_gene_warnings(caught)
+    assert params['data']['training_genes']['status'] == 'written'
+    assert params['data']['training_genes']['sha256'] == genes_sha256(
+        EXPRESSED)
+    assert resolve_training_genes('auto', folder, params)[0].sha256 == (
+        genes_sha256(EXPRESSED))
+    # Another configured list does not stop the resumed run: the folder's
+    # list is kept
+    (tmp_path / 'other.txt').write_text(gene(300) + '\n')
+    with pytest.warns(UserWarning, match="the run folder's .* is kept"):
+        folder, params = run_train(
+            {'training_genes_file_path': str(tmp_path / 'other.txt')},
+            resume=True, epochs=4)
+    assert params['data']['training_genes']['sha256'] == genes_sha256(
+        EXPRESSED)
+    assert read_training_genes(folder / TRAINING_GENES_FILE).genes == set(
+        EXPRESSED)
+
+
+def test_a_resumed_run_without_a_list_and_an_explicit_list(run_train,
+                                                           tmp_path):
+    folder, _ = run_train()
+    _drop_params_record(folder)
+    (tmp_path / 'genes.txt').write_text(gene(200) + '\n' + gene(202) + '\n')
+    with pytest.warns(UserWarning, match='written into the folder of a '
+                                         'resumed run'):
+        folder, params = run_train(
+            {'training_genes_file_path': str(tmp_path / 'genes.txt')},
+            resume=True, epochs=2)
+    assert params['data']['training_genes']['status'] == 'written'
+    assert read_training_genes(folder / TRAINING_GENES_FILE).genes == {
+        gene(200), gene(202)}
+
+
+def test_a_resumed_run_restores_its_recorded_list(run_train, tmp_path):
+    path = _norm_factors(tmp_path)
+    folder, _ = run_train({'norm_factor_file_path': str(path)})
+    written = (folder / TRAINING_GENES_FILE).read_bytes()
+    (folder / TRAINING_GENES_FILE).unlink()
+    # params.yaml records the list: it is derived again
+    folder, params = run_train({'norm_factor_file_path': str(path)},
+                               resume=True, epochs=2)
+    assert params['data']['training_genes']['status'] == 'written'
+    assert read_training_genes(folder / TRAINING_GENES_FILE).sha256 == (
+        genes_sha256(EXPRESSED))
+    assert len((folder / TRAINING_GENES_FILE).read_bytes()) == len(written)
+    # It cannot be derived again: the resume stops
+    (folder / TRAINING_GENES_FILE).unlink()
+    path.with_suffix('.json').unlink()
+    with pytest.raises(ValueError, match='Restore the file'):
+        run_train({'norm_factor_file_path': str(path)}, resume=True,
+                  epochs=3)

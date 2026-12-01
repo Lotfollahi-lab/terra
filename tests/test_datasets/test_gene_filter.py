@@ -385,6 +385,32 @@ def test_scan_of_the_corpus(corpus):
     assert empty['n_rows'] == 0 and len(empty['dataset_tokens']) == 0
 
 
+@pytest.mark.parametrize('fmt', ['compact', 'padded'])
+def test_scan_counts_the_cells_the_drop_empties(corpus, fmt):
+    # Cell 13 expresses untrained genes only; dropping every gene empties
+    # all rows (cells 12 and 30 were empty before)
+    everything = np.ones_like(corpus['drop'])
+    everything[0] = False
+    for drop in (corpus['drop'], everything):
+        scan = scan_dataset(corpus[fmt], drop, seq_len_cell=256,
+                            window=PROD_SEQ)
+        plain = _cell_dataset(corpus[fmt], 256, PROD_NEIGHS)
+        dropped = _cell_dataset(corpus[fmt], 256, PROD_NEIGHS,
+                                drop_gene_tokens=drop)
+        cell = every = 0
+        for i in range(len(plain)):
+            before, after = plain[i]['tokens'], dropped[i]['tokens']
+            cell += bool(before[:256].any() and not after[:256].any())
+            every += bool(before.any() and not after.any())
+        assert scan['n_rows_cell_emptied'] == cell
+        assert scan['n_rows_all_emptied'] == every
+    assert cell == N_CELLS - 2 and every == N_CELLS
+    scan = scan_dataset(corpus[fmt], corpus['drop'], seq_len_cell=256,
+                        window=PROD_SEQ)
+    assert scan['n_rows_cell_emptied'] == 1
+    assert scan['n_rows_all_emptied'] == 0
+
+
 def test_without_a_filter_items_are_unchanged(corpus):
     nothing = np.zeros_like(corpus['drop'])
     for name in ('compact', 'padded'):
@@ -509,6 +535,9 @@ def test_legacy_layout_drops_without_refill():
     assert scan['n_read_segments_changed'] == 5
     # Full windows that lost genes: row 0 segment 0, row 1 segment 1
     assert scan['n_read_segments_short'] == 2
+    # Row 1's own segment keeps no gene; its neighbours keep genes
+    assert scan['n_rows_cell_emptied'] == 1
+    assert scan['n_rows_all_emptied'] == 0
     assert scan['dataset_tokens'].tolist() == [2, 3, 4, 5]
     assert scan['excluded_tokens'].tolist() == [3]
     assert scan['excluded_n_cells'].tolist() == [2]

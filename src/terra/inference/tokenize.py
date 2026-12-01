@@ -32,6 +32,7 @@ from terra.tokenizers.gene_panels import (RANK_REGISTRY_MESSAGE,
                                           resolve_model_registry,
                                           vocabulary_gene_ids)
 from terra.tokenizers.training_genes import (GeneExclusionReport,
+                                             check_training_genes,
                                              resolve_training_genes)
 from terra.utils.embedding import (create_binary_selection_mask,
                                        compute_mean_unmasked_emb,
@@ -264,8 +265,13 @@ def tokenize_adata(adata: ad.AnnData,
     else:
         with open(token_dictionary_file_path, 'rb') as file:
             vocabulary = vocabulary_gene_ids(pickle.load(file))
+        # A list without a gene of the model (e.g. a file of another
+        # format), or one that leaves out every gene of the data, would give
+        # the model no gene
+        check_training_genes(restriction, vocabulary)
         report = GeneExclusionReport.from_adata(adata, restriction,
                                                 vocabulary)
+        report.check_genes_left()
         if warn_excluded_genes:
             report.warn(
                 'the INFO log, or terra.tokenizers.training_genes.'

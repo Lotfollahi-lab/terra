@@ -649,6 +649,15 @@ def _lora_scaling(finetuned_checkpoint_dir: Path) -> float:
     return finetune_params['peft_alpha'] / finetune_params['peft_rank']
 
 
+# Files of the pretrained model folder that prepare_finetuned_model copies
+# besides model_config.yaml and token_dictionary.pkl: the optional files of a
+# Hub bundle (terra.hub.BUNDLE_FILES, without the checkpoint and the card)
+PRETRAINED_BUNDLE_FILES = (
+    'ensembl_dictionary.pkl', 'ensembl_dic.pkl', 'gene_count_dictionary.pkl',
+    'norm_factors.csv', 'pf_targets.csv', 'gene_panel_registry.json',
+    'training_genes.json')
+
+
 def prepare_finetuned_model(
         finetuned_checkpoint_dir: str,
         pretrained_model_dir: str,
@@ -658,14 +667,17 @@ def prepare_finetuned_model(
     ) -> str:
     """Assemble an embeddable model folder from a fine-tuning checkpoint.
 
-    Copies ``model_config.yaml``, ``token_dictionary.pkl`` and the
-    gene-reference files from the pretrained model, loads a checkpoint written
-    by :func:`finetune_self_supervised`, optionally merges its LoRA adapters
-    into the base weights, and writes a self-contained model folder
-    (``model_config.yaml``, ``token_dictionary.pkl``, the gene-reference files,
-    ``model_checkpoint.pt``, ``finetuning_metadata.yaml``) that
-    :func:`terra.tokenize_adata` / :func:`terra.embed_dataset` can consume
-    directly.
+    Copies ``model_config.yaml``, ``token_dictionary.pkl`` and the other
+    files of the pretrained bundle that it has (the gene-reference files,
+    ``norm_factors.csv``, ``pf_targets.csv``, ``gene_panel_registry.json``,
+    ``training_genes.json``; ``PRETRAINED_BUNDLE_FILES``) from the pretrained
+    model, loads a checkpoint written by :func:`finetune_self_supervised`,
+    optionally merges its LoRA adapters into the base weights, and writes a
+    self-contained model folder (those files, ``model_checkpoint.pt``,
+    ``finetuning_metadata.yaml``) that :func:`terra.tokenize_adata` /
+    :func:`terra.embed_dataset` can consume directly. The fine-tuned model
+    keeps the pretrained model's training-gene list (its fine-tuning data
+    were tokenized for the pretrained model).
 
     Parameters
     ----------
@@ -701,14 +713,19 @@ def prepare_finetuned_model(
                  output_dir / 'model_config.yaml')
     shutil.copy2(pretrained_model_dir / 'token_dictionary.pkl',
                  output_dir / 'token_dictionary.pkl')
-    # Carry over the gene-reference files (when present) so the fine-tuned
-    # bundle is self-contained: harmonization/embedding then reproduces the
-    # training-time gene mapping, exactly as for the pretrained bundles.
-    # Without these, embedding via the model folder falls back to a generic
-    # Ensembl mapping that does not match the tokens the model was trained on.
-    for ref_file in ('ensembl_dictionary.pkl', 'gene_count_dictionary.pkl'):
+    # Carry over the other files of the pretrained bundle (when present) so
+    # the fine-tuned bundle is self-contained: the gene-reference files
+    # (harmonization/embedding then reproduce the training-time gene mapping;
+    # without them, embedding via the model folder falls back to a generic
+    # Ensembl mapping that does not match the tokens the model was trained
+    # on), the normalization files, the gene panel registry and the
+    # training-gene list that model_config.yaml records (inference reads
+    # them from the model folder, and fails or falls back to the recorded
+    # paths of the training run without them). The fine-tuning data were
+    # tokenized for the pretrained model, i.e. with its training genes.
+    for ref_file in PRETRAINED_BUNDLE_FILES:
         ref_src = pretrained_model_dir / ref_file
-        if ref_src.exists():
+        if ref_src.is_file():
             shutil.copy2(ref_src, output_dir / ref_file)
 
     # Locate the checkpoint to prepare

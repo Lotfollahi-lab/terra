@@ -264,6 +264,10 @@ class _Totals:
         self.n_short = 0
         self.genes_before = 0
         self.genes_after = 0
+        # Rows the drop leaves without a gene: in their own segment (the
+        # cell embedding is empty), and in every segment read
+        self.n_cell_emptied = 0
+        self.n_all_emptied = 0
 
     def add_segment0(self, rows, tokens, dropped, size):
         """Genes of the index cells (each row once)."""
@@ -280,6 +284,13 @@ class _Totals:
         self.n_short += int((short & read).sum())
         self.genes_before += int(before[read].sum())
         self.genes_after += int(after[read].sum())
+
+    def add_emptied(self, cell_before, cell_after, row_before, row_after):
+        """Rows with read genes before the drop and none after it."""
+        self.n_cell_emptied += int(((cell_before > 0)
+                                    & (cell_after == 0)).sum())
+        self.n_all_emptied += int(((row_before > 0)
+                                   & (row_after == 0)).sum())
 
 
 def _scan_compact(table, drop, totals, seq_len_cell, n_read_segments):
@@ -323,6 +334,11 @@ def _scan_compact(table, drop, totals, seq_len_cell, n_read_segments):
     read = (seg_index < n_read_segments if n_read_segments is not None
             else np.ones(n_seg, dtype=bool))
     totals.add_segments(read, changed, short, before, after)
+    own = seg_index == 0
+    totals.add_emptied(
+        before[own], after[own],
+        np.bincount(seg_row[read], weights=before[read], minlength=n_rows),
+        np.bincount(seg_row[read], weights=after[read], minlength=n_rows))
     return n_rows
 
 
@@ -360,6 +376,9 @@ def _scan_padded(table, drop, totals, window, seq_len_cell,
             reads = [seq_len_cell] * len(windows)
         else:
             reads = list(read_lengths)[:len(windows)]
+        row_before = np.zeros(len(rows), dtype=np.int64)
+        row_after = np.zeros(len(rows), dtype=np.int64)
+        cell_before = cell_after = row_before
         for s, ((a, b), read_len) in enumerate(zip(windows, reads)):
             dropped, changed, short, before, after = _scan_padded_window(
                 arr[:, a:b], drop, read_len)
@@ -367,9 +386,14 @@ def _scan_padded(table, drop, totals, window, seq_len_cell,
                 totals.add_segment0(
                     np.repeat(rows, b - a), arr[:, a:b].ravel(),
                     dropped.ravel(), drop.size)
-            read = np.full(len(rows), n_read_segments is None
-                           or s < n_read_segments)
+                cell_before, cell_after = before, after
+            is_read = n_read_segments is None or s < n_read_segments
+            read = np.full(len(rows), is_read)
             totals.add_segments(read, changed, short, before, after)
+            if is_read:
+                row_before = row_before + before
+                row_after = row_after + after
+        totals.add_emptied(cell_before, cell_after, row_before, row_after)
     return n_rows
 
 
@@ -422,7 +446,11 @@ def scan_dataset(dataset,
         whose input can hold fewer genes than a tokenization without the
         dropped genes; an upper bound, as a segment holding exactly as many
         genes as the cell expresses counts as full), and the mean genes per
-        read segment before and after the drop; 'window', 'seq_len_cell'.
+        read segment before and after the drop; 'n_rows_cell_emptied' (rows
+        whose own segment held genes the model reads and keeps none: their
+        cell embedding is empty) and 'n_rows_all_emptied' (rows that keep no
+        gene in any segment read: all their embeddings are zero); 'window',
+        'seq_len_cell'.
     """
     from .compact import is_compact
     drop = np.asarray(drop, dtype=bool)
@@ -455,6 +483,8 @@ def scan_dataset(dataset,
                                                    / n_read),
         'mean_genes_per_read_window_after': float(totals.genes_after
                                                   / n_read),
+        'n_rows_cell_emptied': int(totals.n_cell_emptied),
+        'n_rows_all_emptied': int(totals.n_all_emptied),
         'window': (int(window) if isinstance(window, (int, np.integer))
                    else 0),
         'seq_len_cell': int(seq_len_cell),

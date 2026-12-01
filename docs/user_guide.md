@@ -212,7 +212,14 @@ factors (`data.norm_factor_file_path`, written with a `.json` record by
 terra-reproducibility's `compute_cohort_norm_factors.py`), or the list in
 `data.training_genes_file_path`. `params.yaml` records it under
 `data.training_genes`; when no list can be derived (e.g. norm factors without
-a record), training continues with a warning and the record says why.
+a record, or norm factors that do not leave out exactly the run's held-out
+batches), training continues with a warning and the record says why. Lists
+are written for runs started from scratch: a run that resumes or starts from
+a checkpoint keeps the list of its folder, and a run folder without one (e.g.
+of a run started before training-gene lists) gets none (status
+`not_written`), so its evaluations do not change from one epoch to the next;
+terra-reproducibility's `make_training_gene_list.py` adds a list to such a
+folder when asked.
 
 At inference the list comes from the model folder (`training_genes='auto'`,
 the default of `tokenize_adata`, `embed_dataset`, the gene embedding
@@ -235,9 +242,14 @@ not present in the model's training data and are excluded":
 
 `adata.uns['terra_training_genes']` records the list and the left-out genes;
 the pipeline also writes them next to the harmonized data and into the saved
-dataset folder. Models without a list, such as TERRA-96M and TERRA-112M, are
-run with all genes unless a list file is passed (`training_genes=<path>`);
-`training_genes=None` turns a model's list off.
+dataset folder, and `embed_dataset(..., return_training_genes_report=True)`
+returns the record (the gene embedding functions only warn). The record and
+the warning also count the cells that keep no gene (their cell embeddings are
+empty). Models without a list, such as TERRA-96M and TERRA-112M, are run with
+all genes unless a list file is passed (`training_genes=<path>`: a
+`training_genes.json` or a text file with one Ensembl ID per line; a list
+without a gene of the model, or one that leaves out every gene of the data,
+is refused); `training_genes=None` turns a model's list off.
 
 ## In-silico perturbation
 

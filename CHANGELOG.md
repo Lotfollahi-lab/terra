@@ -22,7 +22,8 @@ and this project adheres to [Semantic Versioning][].
     The applied list and the left-out genes are recorded with the outputs
     (`adata.uns['terra_training_genes']`, side files). Models without a list,
     such as TERRA-96M and TERRA-112M, are run as before unless a list file is
-    passed (`training_genes=`).
+    passed (`training_genes=`). Runs that resume or start from a checkpoint
+    get no new list, so runs started before keep their evaluations.
 -   Gene panel registry (`terra.tokenizers.gene_panels`, opt-in with
     `data.gene_panel_registry_path`): the gene_panel metatoken is keyed by the
     panel of a dataset (its tokenizable genes, near-identical panels merged)

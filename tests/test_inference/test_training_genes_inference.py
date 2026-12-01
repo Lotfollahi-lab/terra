@@ -382,3 +382,148 @@ def test_requested_untrained_genes_get_no_embedding(tiny, tmp_path):
                              **KW)
     assert f'cell_emb_gene{TRAINED[0]}' in out
     assert f'cell_emb_gene{UNTRAINED[0]}' not in out
+
+
+# --------------------------------------------------------------------------
+# Lists that do not fit the model or the data
+# --------------------------------------------------------------------------
+
+def test_list_files_of_another_format_are_refused(tiny, tmp_path):
+    bundle = tiny.bundle('96M')
+    dataset = tiny.dataset(tiny.bundle('112M'))
+    harmonized = _harmonized(tiny, bundle)
+    # A CSV shaped like the norm factors, a TSV, and gene symbols
+    (tmp_path / 'genes.csv').write_text(
+        'gene_id,n_nonzero_cells\n' + ''.join(f'{g},5\n' for g in TRAINED))
+    (tmp_path / 'genes.tsv').write_text(''.join(f'{g}\t5\n' for g in TRAINED))
+    (tmp_path / 'symbols.txt').write_text('CD3E\nMS4A1\n')
+    for name, match in (('genes.csv', r'line 1 .* holds more than one field'),
+                        ('genes.tsv', 'holds more than one field'),
+                        ('symbols.txt', "holds no gene of the model's "
+                                        'vocabulary')):
+        path = str(tmp_path / name)
+        with pytest.raises(ValueError, match=match):
+            embed_dataset(dataset, str(bundle), training_genes=path, **KW)
+        with pytest.raises(ValueError, match=match):
+            _tokenize(bundle, harmonized, tmp_path / f'cache_{name}',
+                      training_genes=path)
+        with pytest.raises(ValueError, match=match):
+            excluded_training_genes(harmonized, str(bundle),
+                                    training_genes=path)
+
+
+def test_a_list_that_leaves_out_every_gene_is_refused(tiny, tmp_path):
+    bundle = tiny.bundle('96M')
+    harmonized = _harmonized(tiny, bundle)[:, :30].copy()
+    present = set(harmonized.var['ensembl_id'])
+    (tmp_path / 'others.txt').write_text(
+        '\n'.join(g for g in GENES if g not in present) + '\n')
+    path = str(tmp_path / 'others.txt')
+    with pytest.raises(ValueError, match='leaves out all 30 genes of this '
+                                         'dataset'):
+        _tokenize(bundle, harmonized, tmp_path / 'a', training_genes=path)
+    dataset = _tokenize(bundle, harmonized, tmp_path / 'b')
+    with pytest.raises(ValueError, match='leaves out all 30 genes'):
+        embed_dataset(dataset, str(bundle), training_genes=path, **KW)
+
+
+def test_cells_left_without_genes_are_reported(tiny, tmp_path):
+    bundle = _list_bundle(tiny, 'tg')
+    adata = tiny.adata(uns=tiny.uns)
+    harmonized = harmonize_adata(
+        adata, gene_mapping_dict_file_path=str(bundle /
+                                               'ensembl_dictionary.pkl'),
+        min_genes_per_cell=0, min_cells_per_gene=0)
+    # Cell 0 expresses untrained genes only
+    import scipy.sparse as sp
+    X = np.asarray(harmonized.X.todense() if sp.issparse(harmonized.X)
+                   else harmonized.X).copy()
+    trained = np.isin(np.asarray(harmonized.var['ensembl_id']), TRAINED)
+    X[0, trained] = 0
+    X[0, ~trained] = np.maximum(X[0, ~trained], 1)
+    harmonized.X = sp.csr_matrix(X)
+    unrestricted = _tokenize(tiny.bundle('112M'), harmonized, tmp_path / 'u')
+    with pytest.warns(UserWarning, match=(
+            r'1 of 40 cells keep no gene in their own segment .* their cell '
+            r'embeddings are empty')):
+        output, report = embed_dataset(unrestricted, str(bundle),
+                                       return_training_genes_report=True,
+                                       **KW)
+    assert report.applied and report.stage == 'dataset'
+    assert report.segments['n_rows_cell_emptied'] == 1
+    assert report.segments['n_rows_all_emptied'] == 0
+    assert not np.abs(output['cell_emb'][0]).any()
+    record = report.to_uns()
+    assert record['n_rows_cell_emptied'] == 1
+    # New data: the tokenizer warns, and says how to remove such cells
+    with pytest.warns(UserWarning, match=(
+            r'1 of 40 cells have no expressed gene among the genes it '
+            r'tokenizes .* keep the cells that express a training gene')):
+        _tokenize(bundle, harmonized, tmp_path / 'r')
+    # Without a list the report says why
+    _, report = embed_dataset(unrestricted, str(bundle), training_genes=None,
+                              return_training_genes_report=True, **KW)
+    assert not report.applied and 'training_genes=None' in report.reason
+
+
+def test_a_list_added_against_the_runs_record_warns(tiny, tmp_path):
+    from terra.tokenizers.training_genes import resolve_training_genes
+    bundle = _list_bundle(tiny, 'tg')
+    with open(bundle / 'model_config.yaml') as f:
+        config = yaml.safe_load(f)
+    for status in ('unavailable', 'disabled'):
+        config['data']['training_genes'] = {'status': status,
+                                            'reason': 'why not'}
+        with pytest.warns(UserWarning, match=(
+                rf"records that training wrote no training-gene list "
+                rf"\({status}: ")):
+            listed, _ = resolve_training_genes('auto', bundle, config)
+        assert listed.sha256 == genes_sha256(TRAINED)
+    # A run that resumed without a list: a list added later is applied
+    config['data']['training_genes'] = {'status': 'not_written',
+                                        'reason': 'resumed'}
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        listed, _ = resolve_training_genes('auto', bundle, config)
+    assert listed.sha256 == genes_sha256(TRAINED)
+    # Without a list the reason is recorded
+    listed, reason = resolve_training_genes('auto', tmp_path, config)
+    assert listed is None and 'resumed' in reason
+
+
+def test_prepared_finetuned_models_carry_the_bundle_files(tiny, tmp_path):
+    import shutil
+
+    import torch
+
+    from terra.hub import BUNDLE_FILES
+    from terra.training.finetune_self_supervised import (
+        PRETRAINED_BUNDLE_FILES, prepare_finetuned_model)
+    assert set(PRETRAINED_BUNDLE_FILES) == set(BUNDLE_FILES) - {
+        'model_checkpoint.pt', 'model_config.yaml', 'token_dictionary.pkl',
+        'README.md'}
+    # A model folder whose config records the list at a path that is gone
+    # later (e.g. the training run folder on the farm)
+    pretrained = tmp_path / 'pretrained'
+    shutil.copytree(_list_bundle(tiny, 'tg'), pretrained)
+    with open(pretrained / 'model_config.yaml') as f:
+        config = yaml.safe_load(f)
+    config['data']['training_genes']['path'] = str(tmp_path / 'gone.json')
+    with open(pretrained / 'model_config.yaml', 'w') as f:
+        yaml.safe_dump(config, f)
+    (pretrained / 'gene_panel_registry.json').write_text('{}')
+    run = tmp_path / 'run'
+    run.mkdir()
+    torch.save(torch.load(pretrained / 'model_checkpoint.pt'),
+               run / 'checkpoint_epoch_1.pt')
+    prepared = tmp_path / 'prepared'
+    prepare_finetuned_model(str(run), str(pretrained), str(prepared))
+    for name in ('training_genes.json', 'gene_panel_registry.json',
+                 'ensembl_dictionary.pkl', 'gene_count_dictionary.pkl'):
+        assert (prepared / name).read_bytes() == (
+            pretrained / name).read_bytes(), name
+    shutil.rmtree(pretrained)
+    dataset = tiny.dataset(tiny.bundle('112M'))
+    with pytest.warns(UserWarning, match=r'^20 of 60 genes'):
+        output = embed_dataset(dataset, str(prepared), **KW)
+    assert np.isfinite(output['cell_emb']).all()

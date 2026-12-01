@@ -179,7 +179,8 @@ def infer_token_distance(
         `include_special_tokens=True`. Default `False` (padded, as before).
     training_genes:
         Genes the model may be given, as for ``embed_dataset``; the same
-        genes are left out of both datasets.
+        genes are left out of both datasets. The outputs do not record the
+        restriction (the warning and the INFO log name the left-out genes).
 
     Returns
     -----------

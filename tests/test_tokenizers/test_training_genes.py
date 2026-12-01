@@ -61,6 +61,8 @@ def _norm_factors(tmp_path, record=True, **record_overrides):
 
 
 EXPRESSED_VOCABULARY = [gene(i) for i in range(10)]
+# The batches the record of _norm_factors leaves out
+HELDOUT = ['1_batch0', '2_batch0']
 
 
 # --------------------------------------------------------------------------
@@ -70,7 +72,7 @@ EXPRESSED_VOCABULARY = [gene(i) for i in range(10)]
 def test_derive_expressed_vocabulary_genes(tmp_path):
     genes, source = derive_training_genes(
         _norm_factors(tmp_path), VOCABULARY,
-        heldout_batch_ids=['1_batch0'], n_training_rows=100)
+        heldout_batch_ids=HELDOUT, n_training_rows=100)
     # Probed-but-unexpressed and non-vocabulary genes are left out
     assert genes == EXPRESSED_VOCABULARY
     assert source['method'] == 'norm_factors'
@@ -98,16 +100,42 @@ def test_derive_needs_every_heldout_batch_excluded(tmp_path):
                               heldout_batch_ids=['1_batch0', '3_batch0'])
 
 
+def test_derive_needs_the_heldout_batches_of_the_record(tmp_path):
+    # The record leaves out batches the model trains on (e.g. a run on all
+    # cells with train-only norm factors): their genes would be missing
+    path = _norm_factors(tmp_path)
+    for heldout in (['1_batch0'], []):
+        with pytest.raises(TrainingGenesUnavailable, match=(
+                r"leave out 1 batches that the model does not hold out .*"
+                r"'2_batch0'" if heldout else
+                r'leave out 2 batches that the model does not hold out')):
+            derive_training_genes(path, VOCABULARY,
+                                  heldout_batch_ids=heldout,
+                                  n_training_rows=50)
+    # A record without excluded batches fits a model trained on all cells
+    genes, _ = derive_training_genes(
+        _norm_factors(tmp_path, excluded_batch_ids=[]), VOCABULARY,
+        n_training_rows=100)
+    assert genes == EXPRESSED_VOCABULARY
+
+
 def test_derive_compares_the_training_rows(tmp_path):
     path = _norm_factors(tmp_path)
     with pytest.raises(TrainingGenesUnavailable, match='more than'):
-        derive_training_genes(path, VOCABULARY, n_training_rows=101)
+        derive_training_genes(path, VOCABULARY, heldout_batch_ids=HELDOUT,
+                              n_training_rows=101)
     genes, source = derive_training_genes(path, VOCABULARY,
+                                          heldout_batch_ids=HELDOUT,
                                           n_training_rows=60)
     assert genes == EXPRESSED_VOCABULARY
     assert len(source['notes']) == 1 and 'never saw' in source['notes'][0]
-    _, source = derive_training_genes(path, VOCABULARY, n_training_rows=None)
-    assert 'not known' in source['notes'][0]
+    _, source = derive_training_genes(path, VOCABULARY,
+                                      heldout_batch_ids=HELDOUT,
+                                      n_training_rows=None)
+    assert source['notes'] == [
+        'The number of training rows was not compared with the 100 cells of '
+        'the norm factors (it was not given, e.g. epoch splits); the list '
+        'covers the cells of the norm factors.']
 
 
 def test_derive_needs_the_columns(tmp_path):
@@ -115,7 +143,7 @@ def test_derive_needs_the_columns(tmp_path):
     frame = pd.read_csv(path).drop(columns='n_nonzero_cells')
     frame.to_csv(path, index=False)
     with pytest.raises(TrainingGenesUnavailable, match='n_nonzero_cells'):
-        derive_training_genes(path, VOCABULARY)
+        derive_training_genes(path, VOCABULARY, heldout_batch_ids=HELDOUT)
 
 
 def test_derive_refuses_an_inconsistent_file(tmp_path):
@@ -125,12 +153,12 @@ def test_derive_refuses_an_inconsistent_file(tmp_path):
     frame.loc[0, 'tie_break_mean'] = 9.0
     frame.to_csv(path, index=False)
     with pytest.raises(TrainingGenesUnavailable, match='inconsistent'):
-        derive_training_genes(path, VOCABULARY)
+        derive_training_genes(path, VOCABULARY, heldout_batch_ids=HELDOUT)
     frame = pd.read_csv(_norm_factors(tmp_path))
     frame.loc[0, 'n_probing_cells'] = 0
     frame.to_csv(path, index=False)
     with pytest.raises(TrainingGenesUnavailable, match='inconsistent'):
-        derive_training_genes(path, VOCABULARY)
+        derive_training_genes(path, VOCABULARY, heldout_batch_ids=HELDOUT)
 
 
 def test_derive_legacy_all_cell_file(tmp_path):
@@ -158,7 +186,8 @@ def test_derive_uses_the_first_row_of_a_gene(tmp_path):
     duplicate['n_cells'] = 5
     duplicate['tie_break_mean'] = 0.7
     pd.concat([frame, duplicate]).to_csv(path, index=False)
-    genes, _ = derive_training_genes(path, VOCABULARY)
+    genes, _ = derive_training_genes(path, VOCABULARY,
+                                     heldout_batch_ids=HELDOUT)
     assert genes == EXPRESSED_VOCABULARY
 
 

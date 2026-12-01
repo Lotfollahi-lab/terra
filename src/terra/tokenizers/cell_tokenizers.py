@@ -1716,10 +1716,18 @@ class CellGraphTokenizer(CellBaseTokenizer):
                     f'lengthens the segments of {n_shifted_cells} cells, moves '
                     'them away from the positions the model expects and drops '
                     'their farthest neighbors.')
-            message += (
-                ' Remove such cells before tokenization, e.g. with '
-                '`min_genes_per_cell >= 1` in `harmonize_adata` or '
-                '`harmonize_tokenize_embed_pipeline`')
+            if self.restrict_to_genes is not None:
+                # harmonize_adata's filter counts every gene of a cell
+                message += (
+                    ' Remove such cells before tokenization, e.g. keep the '
+                    'cells that express a training gene: '
+                    '`min_genes_per_cell` in `harmonize_adata` counts all '
+                    'genes, not only the training genes, so it keeps them')
+            else:
+                message += (
+                    ' Remove such cells before tokenization, e.g. with '
+                    '`min_genes_per_cell >= 1` in `harmonize_adata` or '
+                    '`harmonize_tokenize_embed_pipeline`')
             if n_shifted_cells > 0:
                 message += (
                     ', or keep an all-padding segment for them as neighbors '

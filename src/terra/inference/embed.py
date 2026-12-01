@@ -41,6 +41,7 @@ from terra.tokenizers.gene_panels import (gene_panel_record, gene_panel_used,
                                           vocabulary_gene_ids)
 from terra.tokenizers.training_genes import (UNS_KEY, GeneExclusionReport,
                                              TrainingGenes,
+                                             check_training_genes,
                                              model_has_training_genes,
                                              resolve_training_genes)
 from terra.utils.embedding import (create_binary_selection_mask,
@@ -377,6 +378,9 @@ def _training_gene_filter(dataset: Dataset,
     if restriction is None:
         logger.info(f'Training genes: {reason}.')
         return None, GeneExclusionReport.not_applied(reason, stage='dataset')
+    # A list without a gene of the model (e.g. a file of another format)
+    # would leave out every gene
+    check_training_genes(restriction, vocabulary_gene_ids(token_dict))
     lut = restriction.untrained_token_lut(token_dict)
     data = model_config['data']
     seq_len_cell = int(data['seq_len_cell'])
@@ -395,6 +399,7 @@ def _training_gene_filter(dataset: Dataset,
             n_read_segments=(int(data['n_segments']) if truncate_neighbors
                              else None))
     report = GeneExclusionReport.from_scan(scan, restriction, token_dict)
+    report.check_genes_left()
     report.warn(full_list, stacklevel=4)
     return lut, report
 
@@ -590,7 +595,8 @@ def embed_dataset(dataset: Dataset,
                                     'softmax'] = 'avg',
                   keep_special_tokens: bool = False,
                   training_genes='auto',
-                  ) -> dict:
+                  return_training_genes_report: bool = False,
+                  ) -> dict | tuple[dict, GeneExclusionReport]:
     """
     Embed a tokenized dataset, returning cell-, neighborhood- and gene-level embeddings.
 
@@ -639,7 +645,15 @@ def embed_dataset(dataset: Dataset,
         genes); a path to a list file; `None` for all genes. The other genes
         are removed from each stored segment of the rows, whose remaining
         genes move up (`terra.datasets.gene_filter`), with a warning naming
-        them. Pass the value given to `tokenize_adata`.
+        them. Pass the value given to `tokenize_adata`. The returned arrays
+        do not record the restriction (only the warning and the INFO log
+        do): use `return_training_genes_report` to keep a record.
+    return_training_genes_report:
+        If `True`, also return the record of the restriction
+        (`terra.tokenizers.training_genes.GeneExclusionReport`: the list
+        applied, or why none was, and the genes it left out; ``to_uns()``
+        gives the record that `harmonize_tokenize_embed_pipeline` and
+        `infer` keep in ``adata.uns['terra_training_genes']``).
 
     Returns
     -----------
@@ -650,6 +664,8 @@ def embed_dataset(dataset: Dataset,
         ``spatial_cell_emb`` (spatially contextualized cell embedding). If
         `return_token_embeddings` is `True`, also contains ``token_emb``
         (per-token embeddings).
+    training_genes_report : GeneExclusionReport
+        Only with `return_training_genes_report`.
     """
     logger.info('STEP 1: LOADING CONFIG...')
     model_config_file_path = Path(model_folder_path) / 'model_config.yaml'
@@ -699,7 +715,7 @@ def embed_dataset(dataset: Dataset,
         model_config, model_folder_path, token_dict,
         pad_special_tokens=pad_spc_tokens)
     # The genes the model is not given (training-gene list)
-    drop_gene_tokens, _ = _training_gene_filter(
+    drop_gene_tokens, training_genes_report = _training_gene_filter(
         dataset, model_folder_path, model_config, token_dict, training_genes)
 
     # Initialize dataloader
@@ -845,6 +861,8 @@ def embed_dataset(dataset: Dataset,
         output_embed["token_emb"] = np.array(torch.cat(
             all_token_emb_list,
             dim=0))
+    if return_training_genes_report:
+        return output_embed, training_genes_report
     return output_embed
 
 
@@ -1370,6 +1388,8 @@ def gene_embed_dataset(dataset: Dataset,
     training_genes:
         Genes the model may be given, as for `embed_dataset`. Requested genes
         that the list leaves out get no embedding (a warning names them).
+        The outputs do not record the restriction (the warnings and the INFO
+        log name the left-out genes).
 
     Returns
     -----------
@@ -1795,6 +1815,8 @@ def get_gene_embed(
     training_genes:
         Genes the model may be given, as for `embed_dataset`. Requested genes
         that the list leaves out get no embedding (a warning names them).
+        The outputs do not record the restriction (the warnings and the INFO
+        log name the left-out genes).
 
     Returns
     -------
@@ -1917,6 +1939,8 @@ def get_average_gene_embed(
     training_genes:
         Genes the model may be given, as for `embed_dataset`. Requested genes
         that the list leaves out get no embedding (a warning names them).
+        The outputs do not record the restriction (the warnings and the INFO
+        log name the left-out genes).
 
     Returns
     -------
