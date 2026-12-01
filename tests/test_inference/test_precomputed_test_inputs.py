@@ -304,3 +304,74 @@ def test_padded_lengths_list_is_used_and_checked(tiny, corpora, tmp_path,
         tmp_path / 'long.pkl')
     with pytest.raises(ValueError, match='49 entries, but the dataset has 48'):
         _run(args, bundle)
+
+
+# --------------------------------------------------------------------------
+# With a training-gene list: the split selects the rows, the list drops genes
+# within them (terra.tokenizers.training_genes)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize('model,corpus_model,fmt', [
+    ('112M', '112M', 'compact'), ('sliced', '112M', 'compact'),
+    ('112M', '112M', 'padded')])
+def test_training_genes_with_eval_inputs(tiny, corpora, tmp_path,
+                                         monkeypatch, model, corpus_model,
+                                         fmt):
+    from terra.tokenizers.training_genes import UNS_KEY, write_training_genes
+    bundle, config = _model(tiny, model)
+    corpus_path, raw = corpora[(corpus_model, fmt)]
+    layout = _layout(config)
+    rows, split_path, lengths_path = _eval_inputs(corpus_path, tmp_path,
+                                                  layout)
+    # Two thirds of the toy vocabulary were trained
+    genes = [f'ENSG{i + 1:011d}' for i in range(60) if i % 3 != 1]
+    list_path = tmp_path / 'training_genes.json'
+    write_training_genes(list_path, genes, source={'method': 'explicit'})
+    made = []
+    init = infer_module.init_cell_dataset
+
+    def init_cell_dataset(**kwargs):
+        made.append(init(**kwargs))
+        return made[-1]
+    monkeypatch.setattr(infer_module, 'init_cell_dataset', init_cell_dataset)
+
+    def run(args, **kwargs):
+        _, _, test = prepare_dataset(copy.deepcopy(args))
+        return infer(args=copy.deepcopy(args), dataset=test,
+                     load_folder_path=str(bundle),
+                     include_spatial_cell_emb=True, **kwargs)
+
+    # (a) the rows of the test batches, their lengths derived from the rows
+    expected = run(_args(config, bundle, corpus_path, raw,
+                         test_batch_ids=EVAL_BATCHES),
+                   training_genes=str(list_path))
+    # (b) the evaluation split and its lengths list
+    with_inputs = _args(config, bundle, corpus_path, raw,
+                        test_batch_ids=EVAL_BATCHES,
+                        precomputed_test_split=str(split_path),
+                        precomputed_test_n_nonzero_tokens=str(lengths_path))
+    both = run(with_inputs, training_genes=str(list_path))
+    _assert_same_adata(both, expected)
+    a, b = both.uns[UNS_KEY], expected.uns[UNS_KEY]
+    assert a['applied'] and a['n_excluded_genes'] > 0
+    assert a['n_rows'] == len(rows)
+    for key in a:
+        assert np.array_equal(np.asarray(a[key]), np.asarray(b[key])), key
+    # The list drops genes the rows hold: the embeddings are not those of
+    # all genes
+    every_gene = run(with_inputs)
+    assert UNS_KEY not in every_gene.uns
+    keys = [key for key in both.obsm if '_emb_layer_' in key]
+    assert keys and not all(np.array_equal(both.obsm[key],
+                                           every_gene.obsm[key])
+                            for key in keys)
+    # The lengths list counts the genes stored in the rows' layout, also the
+    # ones the training-gene list leaves out when the rows are read: the cell
+    # dataset is given it as it is (and checks it against the stored rows),
+    # and inference does not group the cells by length
+    with open(lengths_path, 'rb') as f:
+        lengths = np.asarray(list(pickle.load(f)))
+    assert list(made[1].n_nz_tokens) == lengths.tolist()
+    read = np.array([int((made[1][i]['tokens'] != 0).sum())
+                     for i in range(len(made[1]))])
+    assert (read <= lengths).all() and (read < lengths).any()

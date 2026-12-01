@@ -101,7 +101,12 @@ def infer(args: dict,
         written with the precomputed evaluation split that `prepare_dataset`
         selects with `data.precomputed_test_split`. A compact dataset then
         checks the list at up to 1000 rows instead of deriving the lengths
-        from its rows. Without it, the lengths are derived as before.
+        from its rows. Without it, the lengths are derived as before. The
+        lengths are those of the stored rows, also when `training_genes`
+        leaves genes out as the rows are read: the list is checked against
+        the stored rows, and inference does not group the cells by length,
+        so the same list serves evaluations with and without a
+        training-gene list.
     dataset:
         Cell dataset for which embeddings will be inferred.
     load_folder_path:
