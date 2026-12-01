@@ -1,10 +1,12 @@
 """
-Genes left out of tokenized rows at inference (``drop_gene_tokens``,
+Genes left out of tokenized rows (``drop_gene_tokens``,
 ``terra.datasets.gene_filter``): each stored segment loses the genes and its
 other entries move up. On the corpus layout (16 x 512, compact, read as
 fewer genes and neighbours) this must give the model input of a tokenization
 with the kept genes only, except in the read segments that the scan flags as
-short, whose input is a strict prefix of it.
+short, whose input is a strict prefix of it. The decision which genes to
+leave out can differ per row (a function of the row) or be given per stored
+entry; it gives the same items as the same decision given as one table.
 """
 
 import pickle
@@ -20,8 +22,11 @@ datasets = pytest.importorskip('datasets')
 from terra.datasets.cell_datasets import (CellGraphDataset,
                                           CellNeighborhoodDataset)
 from terra.datasets.compact import compact_row, expand_compact_item
-from terra.datasets.gene_filter import (drop_tokens_compact,
-                                        drop_tokens_padded, scan_dataset)
+from terra.datasets.gene_filter import (drop_entries_compact,
+                                        drop_entries_padded,
+                                        drop_tokens_compact,
+                                        drop_tokens_padded, scan_dataset,
+                                        token_lut)
 from terra.tokenizers import CellGraphTokenizer
 
 
@@ -85,6 +90,47 @@ def test_compact_and_padded_filters_agree(seed):
         kept = kept[:last[-1] + 1] if len(last) else kept[:0]
         assert out[s, :len(kept)].tolist() == kept.tolist()
         assert not out[s, len(kept):].any()
+
+
+@pytest.mark.parametrize('seed', range(10))
+def test_entry_masks_equal_lookup_tables(seed):
+    # The decision per stored entry (e.g. made for one row) gives the row of
+    # the same decision as a table; a mask that marks padding keeps it
+    rng = np.random.default_rng(100 + seed)
+    n_segments, seg_len = 4, 8
+    mis = n_segments * seg_len
+    tokens, values = _random_row(rng, n_segments, seg_len)
+    drop = token_lut(rng.choice(np.arange(2, 60), 20, replace=False), 70)
+    t, v, lengths = compact_row(tokens, values, n_segments, mis, np.int16)
+
+    def compact():
+        return {'gene_tokens': t.copy(), 'gene_expr': v.copy(),
+                'segment_lengths': lengths.copy(),
+                'model_input_size': np.int32(mis)}
+
+    def padded():
+        return {'gene_tokens': torch.as_tensor(tokens),
+                'gene_expr': torch.as_tensor(values, dtype=torch.float32)}
+
+    by_table = expand_compact_item(drop_tokens_compact(compact(), drop))
+    by_mask = expand_compact_item(drop_entries_compact(
+        compact(), drop[t] | (t == 0)))
+    _assert_same(by_table, by_mask)
+    by_table = drop_tokens_padded(padded(), drop, window=seg_len)
+    by_mask = drop_entries_padded(padded(), drop[tokens] | (tokens == 0),
+                                  window=seg_len)
+    _assert_same(by_table, by_mask)
+    with pytest.raises(ValueError, match='shape'):
+        drop_entries_padded(padded(), np.zeros(3, dtype=bool), seg_len)
+
+
+def test_token_lut():
+    lut = token_lut([5, 0, 3, 5], 8)
+    assert lut.tolist() == [False, False, False, True, False, True, False,
+                            False]
+    assert not token_lut(np.array([], dtype=np.int64), 4).any()
+    with pytest.raises(ValueError, match='outside'):
+        token_lut([8], 8)
 
 
 def test_padded_filter_with_segment_bounds():
@@ -348,6 +394,75 @@ def test_without_a_filter_items_are_unchanged(corpus):
         for i in range(len(plain)):
             _assert_same(plain[i], none[i])
             _assert_same(plain[i], empty[i])
+
+
+def _half_of_the_genes(size, calls=None):
+    """
+    A decision per row: half of the genes the row stores (the cell and its
+    neighbours), drawn with the row's index as the seed; every fourth row is
+    read as stored (`None`).
+    """
+    def drop(index, row):
+        tokens = np.asarray(row['gene_tokens'])
+        if calls is not None:
+            calls.append((index, tokens.copy()))
+        if index % 4 == 3:
+            return None
+        genes = np.unique(tokens[tokens != 0])
+        rng = np.random.default_rng(index)
+        return token_lut(rng.choice(genes, len(genes) // 2, replace=False),
+                         size)
+    return drop
+
+
+@pytest.mark.parametrize('seq_len_cell,n_neighs', [(256, 10), (512, 16)])
+def test_a_decision_per_row(corpus, seq_len_cell, n_neighs):
+    # A function of the row gives each row the items of its own table, for
+    # compact and padded rows alike (e.g. a random gene subset per training
+    # example; the corpus rows are refilled from their stored genes)
+    size = len(corpus['drop'])
+    stored = corpus['compact'].with_format('numpy')['gene_tokens']
+    calls = []
+    per_row = {name: _cell_dataset(corpus[name], seq_len_cell, n_neighs,
+                                   drop_gene_tokens=_half_of_the_genes(
+                                       size, calls if name == 'compact'
+                                       else None))
+               for name in ('compact', 'padded')}
+    plain = _cell_dataset(corpus['compact'], seq_len_cell, n_neighs)
+    decide = _half_of_the_genes(size)
+    n_changed = 0
+    for i in range(len(plain)):
+        a = per_row['compact'][i]
+        # The function got the row's index and its stored row
+        index, tokens = calls[-1]
+        assert index == i and np.array_equal(tokens, stored[i])
+        _assert_same(a, per_row['padded'][i])
+        lut = decide(i, {'gene_tokens': stored[i]})
+        if lut is None:
+            _assert_same(a, plain[i])
+            continue
+        # The same genes are left out of the cell and of every neighbour
+        assert not lut[a['tokens'].numpy()].any()
+        one_table = _cell_dataset(corpus['compact'], seq_len_cell, n_neighs,
+                                  drop_gene_tokens=lut)
+        _assert_same(a, one_table[i])
+        n_changed += not torch.equal(a['tokens'], plain[i]['tokens'])
+    assert n_changed > 0
+
+
+def test_a_decision_per_row_of_a_cell_neighborhood_dataset():
+    rows = [([2, 3, 4, 0, 5, 6, 3, 7, 0, 0, 0, 0],
+             [4, 3, 2, 0, 9, 8, 7, 6, 0, 0, 0, 0])] * 2
+    dataset = _hand_padded(rows)
+    kwargs = dict(dataset=dataset, gt_type='combined',
+                  cell_pos_enc='segment', vocab_size=10, seq_len_cell=4,
+                  seq_len_neighborhood=8, special_tokens=[])
+    tables = [token_lut([3, 6], 10), None]
+    per_row = CellNeighborhoodDataset(
+        **kwargs, drop_gene_tokens=lambda index, row: tables[index])
+    _assert_same(per_row[0], CellNeighborhoodDataset(
+        **kwargs, drop_gene_tokens=tables[0])[0])
+    _assert_same(per_row[1], CellNeighborhoodDataset(**kwargs)[1])
 
 
 # --------------------------------------------------------------------------

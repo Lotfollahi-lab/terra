@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Callable
 from typing import Literal
 
 import datasets
@@ -80,7 +81,7 @@ class CellBaseDataset(Dataset):
                  truncate_neighbors: bool = False,
                  tokenized_seq_len_cell: int | None = None,
                  gene_panel_lookup=None,
-                 drop_gene_tokens: np.ndarray | None = None,
+                 drop_gene_tokens: np.ndarray | Callable | None = None,
                  ):
         """
         Torch CellBaseDataset class.
@@ -132,16 +133,24 @@ class CellBaseDataset(Dataset):
             0), with their metadata 0 as with `pad_special_tokens`. `None`
             (default) reads the stored values.
         drop_gene_tokens:
-            Inference with a subset of the genes (e.g. a model's training
-            genes, `terra.tokenizers.training_genes`): a bool lookup table
-            over the token ids, `True` for the genes to leave out. They are
-            removed from each stored segment of a row before it is read, and
-            the segment's other entries move up
-            (`terra.datasets.gene_filter`): compact rows and padded rows
-            stored with longer segments than the model reads are refilled
-            from their stored genes; rows stored at the read length lose the
-            genes. The lengths the length-grouped sampler uses still count
-            the left-out genes, so this is not for training. `None`
+            Genes to leave out of the rows (`terra.datasets.gene_filter`):
+            a bool lookup table over the token ids, `True` for the genes to
+            leave out of every row (e.g. the genes outside a model's
+            training genes at inference, `terra.tokenizers.training_genes`),
+            or a function of a row that returns the table for that row,
+            ``drop_gene_tokens(index, row)`` with the row's index and the
+            stored row as the dataset's format returns it (before compact
+            rows are expanded; the function must not change it), returning
+            a table or `None` to read the row as stored. It runs where the
+            row is read (in DataLoader workers), so a random choice must
+            draw from a generator seeded per worker. The genes are removed
+            from each stored segment of the row (the cell and its
+            neighbours) before the layout cut, and the segment's other
+            entries move up: compact rows and padded rows stored with longer
+            segments than the model reads are refilled from their stored
+            genes; rows stored at the read length lose the genes. The
+            lengths the length-grouped sampler uses still count the
+            left-out genes (upper bounds of the lengths read). `None`
             (default) reads the rows as stored.
         """
         if gt_type not in ['rank', 'counts', 'combined']:
@@ -282,9 +291,12 @@ class CellBaseDataset(Dataset):
             and _is_numeric_feature(self.dataset.features[col])
         ]
 
-        # Genes left out of every row at inference (None: none)
-        self.drop_gene_tokens = (None if drop_gene_tokens is None
-                                 else np.asarray(drop_gene_tokens, dtype=bool))
+        # Genes left out of the rows (None: none): one lookup table for every
+        # row, or a function of the row that returns its table
+        if drop_gene_tokens is None or callable(drop_gene_tokens):
+            self.drop_gene_tokens = drop_gene_tokens
+        else:
+            self.drop_gene_tokens = np.asarray(drop_gene_tokens, dtype=bool)
 
         # Gene panel registry: the stored gene_panel values are replaced by
         # the registry's panel values in __getitem__. Rows that get no
@@ -310,6 +322,18 @@ class CellBaseDataset(Dataset):
 
     def __len__(self) -> int:
         return self.len
+
+    def _row_drop(self, index: int, item: dict) -> np.ndarray | None:
+        """
+        The lookup table of the genes to leave out of the row `index` (the
+        stored row `item`), or `None` to read it as stored
+        (`drop_gene_tokens`).
+        """
+        drop = self.drop_gene_tokens
+        if drop is None or not callable(drop):
+            return drop
+        drop = drop(index, item)
+        return None if drop is None else np.asarray(drop, dtype=bool)
 
     def _apply_gene_panel_lookup(self, item: dict) -> bool:
         """
@@ -683,16 +707,19 @@ class CellGraphDataset(CellBaseDataset):
         item_dict = {}
 
         # Retrieve Hugging Face item once
-        item = self.dataset[item]
+        index = item
+        item = self.dataset[index]
+        # The genes to leave out of this row (drop_gene_tokens), if any
+        drop = self._row_drop(index, item)
         if self.compact:
-            if self.drop_gene_tokens is not None:
+            if drop is not None:
                 # Leave out genes: each segment refilled from its stored genes
-                item = drop_tokens_compact(item, self.drop_gene_tokens)
+                item = drop_tokens_compact(item, drop)
             # Rebuild the padded gene_tokens / gene_expr of a compact row
             item = expand_compact_item(item)
-        elif self.drop_gene_tokens is not None:
+        elif drop is not None:
             # Leave out genes per stored segment (the stride read)
-            item = drop_tokens_padded(item, self.drop_gene_tokens,
+            item = drop_tokens_padded(item, drop,
                                       window=self.tokenized_seq_len_cell)
         # A row without a (trained) gene panel gets all metatokens padded
         without_panel = self._apply_gene_panel_lookup(item)
@@ -1073,11 +1100,14 @@ class CellNeighborhoodDataset(CellBaseDataset):
         item_dict = {}
 
         # Retrieve Hugging Face item once
-        item = self.dataset[item]
-        if self.drop_gene_tokens is not None:
+        index = item
+        item = self.dataset[index]
+        # The genes to leave out of this row (drop_gene_tokens), if any
+        drop = self._row_drop(index, item)
+        if drop is not None:
             # Leave out genes within the cell and the neighborhood segment
             item = drop_tokens_padded(
-                item, self.drop_gene_tokens,
+                item, drop,
                 window=[0, self.seq_len_cell,
                         self.seq_len_cell + self.seq_len_neighborhood])
         # A row without a (trained) gene panel gets all metatokens padded

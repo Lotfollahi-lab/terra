@@ -1,6 +1,7 @@
 """
-Dropping genes from tokenized rows (inference restricted to a model's
-training genes, `terra.tokenizers.training_genes`).
+Dropping genes from tokenized rows: inference restricted to a model's
+training genes (`terra.tokenizers.training_genes`), or any other decision
+which genes of a row to keep, which may differ from row to row.
 
 The rule: in each STORED segment of a row, the entries whose token is a
 dropped gene are removed and the other entries (genes and padding) keep their
@@ -34,8 +35,16 @@ between genes stays where it is; without `pad_empty_neighbors`, a neighbour
 left without genes keeps its (empty) segment, which a new tokenization
 would drop, lengthening the other segments.
 
-`drop` is a numpy bool lookup table over the token ids (`True` for a dropped
-gene, `TrainingGenes.untrained_token_lut`); padding (0) is never dropped.
+The decision: `drop` is a numpy bool lookup table over the token ids (`True`
+for a dropped gene; padding, id 0, is never dropped). It is a decision over
+genes, so a row loses the same genes in every segment (the cell and its
+neighbours). It can be the same for every row (a model's training genes,
+`TrainingGenes.untrained_token_lut`) or made for each row, e.g. from the
+row's stored genes (`token_lut` builds one from token ids): the functions
+take it per call, and the cell datasets take a function of the row that
+returns it (`CellBaseDataset(drop_gene_tokens=...)`). `drop_entries_compact`
+and `drop_entries_padded` take the decision per stored entry instead (a bool
+mask aligned with the row's `gene_tokens`).
 """
 
 from __future__ import annotations
@@ -51,6 +60,33 @@ def _check_range(tokens: np.ndarray, drop: np.ndarray) -> None:
             'dictionary than the model.')
 
 
+def token_lut(tokens, size: int) -> np.ndarray:
+    """
+    Lookup table over the token ids 0..size-1 that is `True` at `tokens` (an
+    iterable of token ids), e.g. a row's genes to drop. Padding (0) stays
+    `False`.
+    """
+    lut = np.zeros(int(size), dtype=bool)
+    tokens = np.asarray(list(tokens) if not isinstance(tokens, np.ndarray)
+                        else tokens, dtype=np.int64).ravel()
+    if tokens.size:
+        if int(tokens.min()) < 0 or int(tokens.max()) >= lut.size:
+            raise ValueError(f'Token ids outside 0..{lut.size - 1}.')
+        lut[tokens] = True
+    lut[0] = False
+    return lut
+
+
+def _entry_mask(tokens: np.ndarray, dropped) -> np.ndarray:
+    dropped = np.asarray(dropped, dtype=bool)
+    if dropped.shape != tokens.shape:
+        raise ValueError(
+            f'The mask of dropped entries has shape {dropped.shape}, the '
+            f'row has {tokens.shape} gene_tokens entries.')
+    # Padding is never dropped
+    return dropped & (tokens != 0)
+
+
 def drop_tokens_compact(item: dict, drop: np.ndarray) -> dict:
     """
     Remove the dropped genes from the stored entries of a compact row (in
@@ -62,7 +98,7 @@ def drop_tokens_compact(item: dict, drop: np.ndarray) -> dict:
         A compact row ('gene_tokens', 'gene_expr', 'segment_lengths', ...;
         numpy arrays or tensors).
     drop:
-        Lookup table over the token ids.
+        Lookup table over the token ids (the decision for this row).
 
     Returns
     ----------
@@ -74,7 +110,19 @@ def drop_tokens_compact(item: dict, drop: np.ndarray) -> dict:
     if tokens.size == 0:
         return item
     _check_range(tokens, drop)
-    keep = ~drop[tokens]
+    return drop_entries_compact(item, drop[tokens])
+
+
+def drop_entries_compact(item: dict, dropped) -> dict:
+    """
+    `drop_tokens_compact` with the decision per stored entry: `dropped` is a
+    bool mask aligned with the row's stored `gene_tokens` (padding entries
+    are kept whatever it says).
+    """
+    tokens = np.asarray(item['gene_tokens'])
+    if tokens.size == 0:
+        return item
+    keep = ~_entry_mask(tokens, dropped)
     if keep.all():
         return item
     seg_lens = np.asarray(item['segment_lengths'], dtype=np.int64)
@@ -119,7 +167,7 @@ def drop_tokens_padded(item: dict, drop: np.ndarray, window) -> dict:
     item:
         A padded row (torch tensors, as the torch format returns them).
     drop:
-        Lookup table over the token ids.
+        Lookup table over the token ids (the decision for this row).
     window:
         The stored segment length the cell dataset reads the row with (its
         stride, an int dividing the row length), or the bounds of the
@@ -138,11 +186,26 @@ def drop_tokens_padded(item: dict, drop: np.ndarray, window) -> dict:
     tokens = item['gene_tokens']
     t = (tokens.numpy() if isinstance(tokens, torch.Tensor)
          else np.asarray(tokens))
+    if len(t) == 0:
+        return item
+    _check_range(t, drop)
+    return drop_entries_padded(item, drop[t], window)
+
+
+def drop_entries_padded(item: dict, dropped, window) -> dict:
+    """
+    `drop_tokens_padded` with the decision per entry: `dropped` is a bool
+    mask aligned with the row's `gene_tokens` (padding entries are kept
+    whatever it says).
+    """
+    import torch
+    tokens = item['gene_tokens']
+    t = (tokens.numpy() if isinstance(tokens, torch.Tensor)
+         else np.asarray(tokens))
     n = len(t)
     if n == 0:
         return item
-    _check_range(t, drop)
-    dropped = drop[t]
+    dropped = _entry_mask(t, dropped)
     if not dropped.any():
         return item
     order = np.arange(n)
