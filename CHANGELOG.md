@@ -12,6 +12,17 @@ and this project adheres to [Semantic Versioning][].
 
 ### Added
 
+-   Seurat v3 and analytic Pearson residual normalizations with the
+    statistics of other cells: `CellGraphTokenizer(file_statistics_folder_path=...)`
+    normalizes each input file with precomputed statistics, e.g. those of the
+    whole section a file of a few of its cells was taken from, so that these
+    cells are tokenized exactly as in a tokenization of the section (and no
+    LOESS is fitted on the few cells). `terra.tokenizers.file_statistics`
+    computes the statistics of a file as the tokenizer does, without
+    densifying the counts, and writes them with a record that the tokenized
+    dataset references; `seurat_v3_statistics` and
+    `pearson_residual_statistics` expose the statistics of the
+    normalizations. Without the option, tokenization is unchanged.
 -   Compact storage of cell-graph tokenized datasets
     (`CellGraphTokenizer(storage_format='compact')`): rows are stored without
     padding and in the dtypes the model reads, which makes a corpus many times

@@ -92,6 +92,9 @@ from ..preprocessors.normalizers import normalize_by_read_depth
 from ..preprocessors.normalizers import normalize_by_seurat
 from ..preprocessors.normalizers import normalize_by_shifted_log
 from ..preprocessors.normalizers import normalize_by_pflog1ppf
+from .file_statistics import (FILE_STATISTICS_SUFFIX, _read_record,
+                              check_file_statistics, duplicate_stems,
+                              load_file_statistics)
 from .params import write_tokenizer_params
 from .tokenize import (process_gene_expr, process_gene_tokens,
                        rank_gene_order, rank_gene_tokens)
@@ -320,7 +323,29 @@ class CellBaseTokenizer(ABC):
         for any layout read from them. Datasets of one corpus must all be
         written with the same format to be concatenated. See
         `terra.datasets.compact`.
+    file_statistics_folder_path:
+        Cell graph tokenizer only. Folder of Seurat v3 / analytic Pearson
+        residual statistics (`terra.tokenizers.file_statistics`: one
+        `<stem>.npz` per input file `<stem>.h5ad` and the folder's record).
+        The 'seurat_v3' gene normalizations and the
+        'analytic_pearson_residuals' count normalizations then use the
+        statistics of the file's `.npz` instead of statistics of the file's
+        own cells, e.g. those of the whole section a file of a few of its
+        cells was taken from, so that these cells get the values they get in
+        a tokenization of the section. Every input file needs statistics
+        listed in the record, of the same genes in the same order and the
+        same count dtype (and, for 'seurat_v3', fitted with
+        `seurat_loess_span`); the statistics are computed from raw counts, so
+        a Pearson normalization must not follow a cell or gene normalization.
+        The tokenized data record the folder and the sha256 of its record
+        (`file_statistics_folder_path`, `file_statistics_record_sha256` in
+        `terra_tokenizer_params.json`; only with this option, so the records
+        of other tokenizations are unchanged). Default `None`: statistics of
+        each file's own cells (unchanged).
     """
+    # Whether the tokenizer implements `file_statistics_folder_path`
+    _supports_file_statistics = False
+
     def __init__(
             self,
             nproc: int = 1,
@@ -376,6 +401,7 @@ class CellBaseTokenizer(ABC):
             seurat_loess_span: float = 0.75,
             eliminate_stored_zeros: bool = False,
             storage_format: Literal['padded', 'compact'] = 'padded',
+            file_statistics_folder_path: Path | str | None = None,
             ):
         self.nproc = nproc
         self.processing_mode = processing_mode
@@ -416,6 +442,12 @@ class CellBaseTokenizer(ABC):
             raise ValueError(f"Invalid 'storage_format' {storage_format!r}; "
                              f"expected one of {list(STORAGE_FORMATS)}.")
         self.storage_format = storage_format
+        self.file_statistics_folder_path = file_statistics_folder_path
+        # The record of the statistics folder and the sha256 of its file
+        self.file_statistics_record = None
+        self.file_statistics_record_sha256 = None
+        if file_statistics_folder_path is not None:
+            self._init_file_statistics()
 
         # Make the PFlog1pPF target source explicit (frozen-corpus vs per-file)
         # so a missing path can never silently mismatch a frozen-trained model.
@@ -571,6 +603,108 @@ class CellBaseTokenizer(ABC):
                 '`eliminate_stored_zeros=True` (model config key '
                 '`data.eliminate_stored_zeros`).')
         return adata
+
+    def _uses_seurat_statistics(self) -> bool:
+        """Whether a 'seurat_v3' gene normalization reads file statistics."""
+        return 'seurat_v3' in (self.rank_gene_norm_method,
+                               self.count_gene_norm_method)
+
+    def _uses_pearson_statistics(self) -> bool:
+        """Whether a Pearson residual normalization reads file statistics."""
+        return 'analytic_pearson_residuals' in (self.rank_count_norm_method,
+                                                self.count_count_norm_method)
+
+    def _init_file_statistics(self):
+        """
+        Check the settings of `file_statistics_folder_path` and read the
+        record of the statistics folder.
+        """
+        if not self._supports_file_statistics:
+            raise ValueError(
+                "'file_statistics_folder_path' is only implemented for the "
+                "CellGraphTokenizer (the cell-neighborhood tokenizer also "
+                "normalizes the aggregated neighborhood counts, whose "
+                "statistics depend on the neighbor graph of each file).")
+        uses_seurat = self._uses_seurat_statistics()
+        if not (uses_seurat or self._uses_pearson_statistics()):
+            raise ValueError(
+                "'file_statistics_folder_path' is set, but no normalization "
+                "reads file statistics (a 'seurat_v3' gene or an "
+                "'analytic_pearson_residuals' count normalization).")
+        for stream in ('rank', 'count'):
+            if (getattr(self, f'{stream}_count_norm_method')
+                    != 'analytic_pearson_residuals'):
+                continue
+            before = {f'{stream}_{level}_norm_method': getattr(
+                          self, f'{stream}_{level}_norm_method')
+                      for level in ('cell', 'gene')}
+            before = {key: value for key, value in before.items()
+                      if value is not None}
+            if before:
+                raise ValueError(
+                    "The file statistics are of raw counts, but the Pearson "
+                    f"residuals of the {stream} stream follow {before}.")
+        self.file_statistics_record, self.file_statistics_record_sha256 = (
+            _read_record(self.file_statistics_folder_path))
+        recorded_span = self.file_statistics_record.get('seurat_loess_span')
+        if uses_seurat and (recorded_span is None or float(recorded_span)
+                            != float(self.seurat_loess_span)):
+            raise ValueError(
+                f"The statistics of '{self.file_statistics_folder_path}' have "
+                + ("no Seurat v3 statistics" if recorded_span is None else
+                   f"Seurat v3 statistics of LOESS span {recorded_span}")
+                + f", but 'seurat_v3' is fitted with span "
+                f"{self.seurat_loess_span} (seurat_loess_span).")
+        logger.info(
+            "Seurat v3 / Pearson residual statistics: read from "
+            f"'{self.file_statistics_folder_path}' "
+            f"({self.file_statistics_record['n_files']} files, record sha256 "
+            f"{self.file_statistics_record_sha256}).")
+
+    def _check_file_statistics_cover(self, file_paths: list[Path]):
+        """
+        Raise before tokenizing unless the record of the statistics folder
+        lists statistics (with Seurat v3 statistics if needed) for each of
+        `file_paths`, whose stems must be unique.
+        """
+        duplicates = duplicate_stems(file_paths)
+        if duplicates:
+            raise ValueError(
+                "The statistics of a file are found by its stem, but several "
+                f"input files have the stems {duplicates[:5]}.")
+        files = self.file_statistics_record['files']
+        uses_seurat = self._uses_seurat_statistics()
+        missing, without_seurat = [], []
+        for file_path in file_paths:
+            entry = files.get(f'{Path(file_path).stem}{FILE_STATISTICS_SUFFIX}')
+            if entry is None:
+                missing.append(str(file_path))
+            elif uses_seurat and entry.get('seurat_loess_span') is None:
+                without_seurat.append(str(file_path))
+        if missing or without_seurat:
+            raise ValueError(
+                f"The record of '{self.file_statistics_folder_path}' lacks "
+                f"statistics of {len(missing)} input files (e.g. "
+                f"{missing[:3]}) and Seurat v3 statistics of "
+                f"{len(without_seurat)} (e.g. {without_seurat[:3]}).")
+
+    def _file_statistics(self,
+                         adata_file_path: Path | str | None,
+                         ) -> dict | None:
+        """
+        Statistics of the file `adata_file_path` from the statistics folder,
+        or `None` without `file_statistics_folder_path`.
+        """
+        if self.file_statistics_folder_path is None:
+            return None
+        if adata_file_path is None:
+            raise ValueError(
+                "With 'file_statistics_folder_path' the statistics are looked "
+                "up by the name of the tokenized file: tokenize a file "
+                "(adata_file_path), not an AnnData object.")
+        return load_file_statistics(self.file_statistics_folder_path,
+                                    Path(adata_file_path).stem,
+                                    self.file_statistics_record)
 
     def _load_pf_targets(self) -> tuple[float | None, float | None]:
         """Load the frozen corpus-wide PFlog1pPF targets (s1, s2).
@@ -823,6 +957,9 @@ class CellBaseTokenizer(ABC):
         # depend on the file system's listing order: precomputed splits and
         # n_nonzero_tokens lists refer to row numbers
         file_paths = sorted(data_directory.glob(f'**/*.{file_format}'))
+        if self.file_statistics_folder_path is not None:
+            # Before the first file, not after hours of tokenization
+            self._check_file_statistics_cover(file_paths)
         tokenize_file_fn = self._tokenize_adata
 
         # Loop through data directory to tokenize `.h5ad` files
@@ -884,6 +1021,8 @@ class CellBaseTokenizer(ABC):
 
 
 class CellGraphTokenizer(CellBaseTokenizer):
+    _supports_file_statistics = True
+
     def __init__(self,
                  pad_empty_neighbors: bool = False,
                  **base_tokenizer_kwargs,
@@ -976,6 +1115,10 @@ class CellGraphTokenizer(CellBaseTokenizer):
                     'Specify either `adata` or `adata_file_path`, not both.')
             # The caller's AnnData is not modified
             adata = _working_copy(adata)
+        # Seurat v3 / Pearson residual statistics of another file (e.g. of the
+        # section this file's cells were taken from), None without
+        # file_statistics_folder_path
+        file_statistics = self._file_statistics(adata_file_path)
 
         # Sorted indices and no duplicate entries in a sparse adata.X (the
         # ranking paths read the values by storage position). adata is not
@@ -986,6 +1129,17 @@ class CellGraphTokenizer(CellBaseTokenizer):
         # Filter cells based on adata.obs['filter_pass']
         adata = filter_cells(adata)
         adata = self._handle_stored_zeros(adata)
+
+        seurat_statistics = pearson_statistics = None
+        if file_statistics is not None:
+            check_file_statistics(
+                file_statistics, adata.var['ensembl_id'], adata.X.dtype,
+                seurat_loess_span=self.seurat_loess_span,
+                require_seurat=self._uses_seurat_statistics(),
+                require_pearson=self._uses_pearson_statistics(),
+                label=f"'{adata_file_path}'")
+            seurat_statistics = file_statistics['seurat']
+            pearson_statistics = file_statistics['pearson']
 
         adata_neigh = adata
 
@@ -1070,7 +1224,9 @@ class CellGraphTokenizer(CellBaseTokenizer):
                 probed_genes=adata.var['ensembl_id'],
                 norm_factor=norm_factor)              
         elif self.rank_gene_norm_method == 'seurat_v3':
-            adata.layers['X_rank'] = normalize_by_seurat(adata.X, loess_span=self.seurat_loess_span)
+            adata.layers['X_rank'] = normalize_by_seurat(
+                adata.X, loess_span=self.seurat_loess_span,
+                statistics=seurat_statistics)
         else:
             if self.rank_gene_norm_method is None:
                 pass
@@ -1107,7 +1263,9 @@ class CellGraphTokenizer(CellBaseTokenizer):
                 probed_genes=adata.var['ensembl_id'],
                 norm_factor=norm_factor)            
         elif self.count_gene_norm_method == 'seurat_v3':
-            adata.layers['X_count'] = normalize_by_seurat(adata.X, loess_span=self.seurat_loess_span)
+            adata.layers['X_count'] = normalize_by_seurat(
+                adata.X, loess_span=self.seurat_loess_span,
+                statistics=seurat_statistics)
         else:
             if self.count_gene_norm_method is None:
                 pass
@@ -1122,7 +1280,8 @@ class CellGraphTokenizer(CellBaseTokenizer):
                 self.rank_gene_norm_method is not None):
                 raise ValueError('Invalid combination of norm methods.')
             adata.layers['X_rank'] = \
-                normalize_by_analytic_pearson_residuals(adata.layers['X_rank'])           
+                normalize_by_analytic_pearson_residuals(
+                    adata.layers['X_rank'], statistics=pearson_statistics)
         elif self.rank_count_norm_method == 'shifted_log':
             adata.layers['X_rank'] = normalize_by_shifted_log(
                 adata.layers['X_rank'])
@@ -1152,7 +1311,8 @@ class CellGraphTokenizer(CellBaseTokenizer):
                 self.count_gene_norm_method is not None):
                 raise ValueError('Invalid combination of norm methods.')
             adata.layers['X_count'] = \
-                normalize_by_analytic_pearson_residuals(adata.layers['X_count'])            
+                normalize_by_analytic_pearson_residuals(
+                    adata.layers['X_count'], statistics=pearson_statistics)
         elif self.count_count_norm_method == 'shifted_log':
             adata.layers['X_count'] = normalize_by_shifted_log(
                 adata.layers['X_count'])

@@ -88,6 +88,17 @@ def tokenizer_params(tokenizer) -> dict:
     storage_format = getattr(tokenizer, 'storage_format', 'padded')
     if storage_format != 'padded':
         optional['storage_format'] = storage_format
+    # The Seurat v3 / Pearson residual statistics of other files
+    # (`file_statistics_folder_path`), recorded only when used, so the records
+    # of other tokenizations are unchanged; reconcile_tokenizer_params does not
+    # read them (inference computes the statistics of the files it tokenizes)
+    file_statistics_folder_path = getattr(
+        tokenizer, 'file_statistics_folder_path', None)
+    if file_statistics_folder_path is not None:
+        optional['file_statistics_folder_path'] = str(
+            file_statistics_folder_path)
+        optional['file_statistics_record_sha256'] = (
+            tokenizer.file_statistics_record_sha256)
     try:
         from terra import __version__ as terra_version
     except ImportError:
