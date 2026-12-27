@@ -178,6 +178,17 @@ and this project adheres to [Semantic Versioning][].
         the sparse matrix arrays and ranks its genes once. On the same 20,000
         cells it is 1.4x faster with 4 processes and 3x faster with 1; the
         tokenized datasets are identical.
+-   Tokenizing large files with `tokenize_data` needs about a third of the
+    memory, and the tokenized datasets are identical:
+    -   the neighborhood arrays, which are most of a file's tokenized cells in
+        memory, are built in the narrowest dtypes that hold their values
+        exactly (7 instead of 24 bytes per entry with the corpus settings);
+    -   in per-file streaming, each file's cells are freed before the next
+        file is tokenized;
+    -   with `nproc=1`, the examples are formatted without a worker process;
+    -   `stream_per_file` and `use_generator` now default to `True`. The
+        previous defaults give the same rows, but they held every file of the
+        input folder in memory several times over.
 -   The `hst_corpus_110m` model configs now use `attention_backend: flash`
     (and `use_flash_attention: True`, which flash requires).
 -   `stable_rank_ties` (unreleased) now orders equally ranked genes by token

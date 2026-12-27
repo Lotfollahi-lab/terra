@@ -178,6 +178,26 @@ def _canonical_X(X: sp.csr_matrix | sp.csc_matrix | np.ndarray,
     return X
 
 
+def _segment_id_dtype(n_neighs: float | None) -> np.dtype:
+    """
+    Narrowest signed integer dtype (int8, else int16, int32, int64) of the
+    neighbor segment ids that `CellGraphTokenizer._tokenize_adata` stores
+    (2 to the number of neighbors of a cell + 1).
+
+    With `n_neighs`, a cell has at most `n_neighs` neighbors: radius and
+    Delaunay graphs are intersected with the kNN graph (see
+    `construct_neighbor_graph`). Without it, the number of neighbors has no
+    bound, and int32 is used. The dtype depends on the tokenizer settings
+    only, so the files of one dataset all get the same one.
+    """
+    max_id = (np.iinfo(np.int32).max if n_neighs is None
+              else int(np.ceil(n_neighs)) + 1)
+    for dtype in (np.int8, np.int16, np.int32):
+        if max_id <= np.iinfo(dtype).max:
+            return np.dtype(dtype)
+    return np.dtype(np.int64)
+
+
 class CellBaseTokenizer(ABC):
     """
     CellBaseTokenizer class.
@@ -297,15 +317,13 @@ class CellBaseTokenizer(ABC):
         Default `False` keeps them, as existing data were tokenized, and logs
         a warning when they are present.
     stream_per_file:
-        If `True`, assemble the output dataset by building and formatting
-        one HF dataset PER input file and concatenating them, instead of
-        accumulating every file's cells into a single in-memory dict
-        first. This bounds the per-file Python dict to one file at a time
-        and uses Arrow-backed storage for the rest, substantially lowering
-        peak memory for multi-file corpora. Row order is preserved
-        (identical to the default for `processing_mode='sequential'`).
-        Default `False` (legacy behaviour). NOTE: verify output
-        equivalence on a 2-file sample before corpus-scale use.
+        If `True` (default), `tokenize_data` builds and formats one HF
+        dataset PER input file and concatenates them. This bounds the
+        per-file Python dict to one file at a time and uses Arrow-backed
+        storage for the rest, substantially lowering peak memory for
+        multi-file corpora. `False` accumulates every file's cells into a
+        single in-memory dict first; the rows are the same, in the same
+        order, in both processing modes.
     storage_format:
         'padded' (default) stores every row at `model_input_size` gene tokens
         (int64) and values (float64), as existing datasets. 'compact' (cell
@@ -367,7 +385,7 @@ class CellBaseTokenizer(ABC):
             add_neigh_cell_ids: bool = False,
             include_special_tokens: bool = True,
             special_tokens: list[str] | None = None,
-            stream_per_file: bool = False,
+            stream_per_file: bool = True,
             stable_rank_ties: bool = False,
             rank_tie_break_norm_factor: str | None = None,
             zero_expr_from_raw_counts: bool = False,
@@ -648,7 +666,7 @@ class CellBaseTokenizer(ABC):
                       output_directory: Path | str,
                       output_file_prefix: str,
                       file_format: Literal['h5ad'] = 'h5ad',
-                      use_generator: bool = False,
+                      use_generator: bool = True,
                       cache_directory_path: Path | str | None = None,
                       num_shards: int | None = None,
                       keep_in_memory: bool = False,
@@ -669,7 +687,11 @@ class CellBaseTokenizer(ABC):
         file_format:
             Format of input files. Must be `.h5ad` currently.
         use_generator:
-            If `True`, use generator for tokenization, else dict.
+            If `True` (default), write the dataset from a generator that
+            formats one cell at a time. `False` builds an in-memory dataset
+            of the unformatted cells first and formats it with `map`, which
+            gives the same rows but needs several times more memory and
+            time.
         cache_directory_path:
             If specified, cache directory path for dataset creation.
         num_shards:
@@ -681,16 +703,19 @@ class CellBaseTokenizer(ABC):
             # Memory-bounded assembly: build + format ONE HF dataset per
             # input file and concatenate them, so only a single file's
             # Python dict is held at a time (the rest is Arrow-backed).
-            # Row order matches the default for sequential processing.
+            # Row order is the same as without streaming.
             logger.info('Assembling dataset with per-file streaming...')
-            per_file_datasets = [
-                self._create_dataset(
+            per_file_datasets = []
+            for file_dataset_dict in self._iter_file_dicts(
+                    Path(input_directory), file_format):
+                per_file_datasets.append(self._create_dataset(
                     dataset_dict=file_dataset_dict,
                     use_generator=use_generator,
                     cache_directory_path=cache_directory_path,
-                    keep_in_memory=keep_in_memory)
-                for file_dataset_dict in self._iter_file_dicts(
-                    Path(input_directory), file_format)]
+                    keep_in_memory=keep_in_memory))
+                # Free the dict before the next file is tokenized (the loop
+                # variable would keep it alive until the next one is ready)
+                del file_dataset_dict
             tokenized_dataset = concatenate_datasets(per_file_datasets)
         else:
             dataset_dict = self._tokenize_files(
@@ -700,6 +725,8 @@ class CellBaseTokenizer(ABC):
                 use_generator=use_generator,
                 cache_directory_path=cache_directory_path,
                 keep_in_memory=keep_in_memory)
+            # Not needed to save the dataset
+            del dataset_dict
 
         output_path = str(
             (Path(output_directory) / output_file_prefix).with_suffix(
@@ -765,9 +792,11 @@ class CellBaseTokenizer(ABC):
 
         logger.info('Formatting gene tokens...')
 
+        # No worker process for nproc 1 (datasets 4.8 starts one for
+        # num_proc=1, which copies the dataset there and the result back)
         formatted_dataset = dataset.map(
             self._format_examples,
-            num_proc=self.nproc,
+            num_proc=self.nproc if self.nproc > 1 else None,
             keep_in_memory=keep_in_memory,
             features=features)
                 
@@ -1384,6 +1413,14 @@ class CellGraphTokenizer(CellBaseTokenizer):
                 adata_dict['gene_expr_cell'] += sorted_expr[
                     :, :self.model_input_size].tolist()
 
+        # Dtype of the neighbors' values below, which are the cells' own
+        # values: arrays of the count layer's dtype on the sparse path,
+        # float64 lists on the dense path. At least float32, which holds
+        # every value of a float16 or small integer layer exactly.
+        neigh_expr_dtype = (
+            np.dtype(np.float64) if self.rank_differs_from_count
+            else np.result_type(X_count_coding.dtype, np.float32))
+
         # Coding-column count/rank matrices are no longer needed; free them
         # before the (memory-heavy) neighborhood assembly below.
         del X_rank_coding, X_count_coding
@@ -1392,13 +1429,25 @@ class CellGraphTokenizer(CellBaseTokenizer):
         adata_dict['gene_expr_cell_neigh'] = adata_dict['gene_expr_cell']
 
         logger.info('Retrieving tokens for neighborhood cells.')
+        # The neighborhood arrays (most of the memory of the returned dict)
+        # are stored in dtypes that hold each value exactly: the gene tokens
+        # in the dtype of the compact format's tokens (it holds every id of
+        # the token dictionary), the segment ids in the narrowest dtype for
+        # the most neighbors a cell can have, and the values in the dtype of
+        # the cells' own values. They were float64 (24 bytes per entry
+        # instead of 7 with a corpus layout); `_format_examples` gives the
+        # same rows from either.
+        neigh_token_dtype = self.token_dtype
+        neigh_seg_dtype = _segment_id_dtype(self.n_neighs)
+        max_neigh_seg_id = np.iinfo(neigh_seg_dtype).max
+        # Replaced for every cell below
         adata_dict['gene_tokens_neighborhood'] = [
-            np.array([]) for i in range(len(adata))]
+            np.empty(0, dtype=neigh_token_dtype)] * len(adata)
         adata_dict['gene_expr_neighborhood'] = [
-            np.array([]) for i in range(len(adata))]
+            np.empty(0, dtype=neigh_expr_dtype)] * len(adata)
         adata_dict['seg_tokens_neighborhood'] = [
-            np.array([]) for i in range(len(adata))]
-        
+            np.empty(0, dtype=neigh_seg_dtype)] * len(adata)
+
         #adata_dict['cell_degrees'] = []
 
         # Add cell IDs for cell identification when applying perturbations
@@ -1501,10 +1550,18 @@ class CellGraphTokenizer(CellBaseTokenizer):
             # hence the n_gene_segments / cell-segment length that
             # _format_examples derives -- matches the legacy behaviour exactly.
             cap = seg_length if seg_length >= 1 else None
+            if len(ordered_neighbors) + 1 > max_neigh_seg_id:
+                # Not reached with the graphs of construct_neighbor_graph
+                raise ValueError(
+                    f'Cell {i} has {len(ordered_neighbors)} neighbors, more '
+                    f'than {neigh_seg_dtype} segment ids hold.')
 
             # Build each distance-sorted neighborhood sequence with a SINGLE
             # concatenation per cell (previously np.hstack per neighbor ->
-            # O(neighbors^2) reallocation/copy).
+            # O(neighbors^2) reallocation/copy), in the dtypes set above (a
+            # neighbor's tokens are int64, Python ints, or the empty float64
+            # array of a file without vocabulary genes, hence the unsafe
+            # casting of the token ids, which all fit).
             gene_token_parts = [adata_dict['gene_tokens_neighborhood'][i]]
             gene_expr_parts = [adata_dict['gene_expr_neighborhood'][i]]
             seg_token_parts = [adata_dict['seg_tokens_neighborhood'][i]]
@@ -1521,13 +1578,14 @@ class CellGraphTokenizer(CellBaseTokenizer):
                     neigh_expr = neigh_expr[:cap]
                 gene_token_parts.append(neigh_tokens)
                 gene_expr_parts.append(neigh_expr)
-                seg_token_parts.append([j + 2] * len(neigh_tokens))
-            adata_dict['gene_tokens_neighborhood'][i] = np.hstack(
-                gene_token_parts)
-            adata_dict['gene_expr_neighborhood'][i] = np.hstack(
-                gene_expr_parts)
-            adata_dict['seg_tokens_neighborhood'][i] = np.hstack(
-                seg_token_parts)
+                seg_token_parts.append(
+                    np.full(len(neigh_tokens), j + 2, dtype=neigh_seg_dtype))
+            adata_dict['gene_tokens_neighborhood'][i] = np.concatenate(
+                gene_token_parts, dtype=neigh_token_dtype, casting='unsafe')
+            adata_dict['gene_expr_neighborhood'][i] = np.concatenate(
+                gene_expr_parts, dtype=neigh_expr_dtype)
+            adata_dict['seg_tokens_neighborhood'][i] = np.concatenate(
+                seg_token_parts, dtype=neigh_seg_dtype)
 
             # Relative coordinates of each (distance-sorted) neighbor
             adata_dict['rel_x_coord'][i].extend(
